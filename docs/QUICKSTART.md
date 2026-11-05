@@ -107,26 +107,35 @@ isolated-harness codex --workspace /path/to/project --environment drawing-review
 cover smaller analysis and document tasks. See [Custom environments](ENVIRONMENTS.md)
 for all presets, custom specifications, TLS certificates, and reset workflow.
 
-## Reuse a runtime that an agent built
+## Manage environments
 
-If an earlier workspace already contains a compatible Linux runtime at
-`runtime/`, import it into Isolated Harness once. The managed copy is stored
-outside both projects, mounted read-only for later runs, and does not bring its
-mutable download cache unless requested.
+Built and imported toolsets share one inventory and one launch option:
 
 ```sh
-isolated-harness runtime import --name drawing-runtime \
-  --source /path/to/earlier-project/runtime
-
-isolated-harness codex --workspace /path/to/new-project \
-  --environment drawing-review-v1 --runtime drawing-runtime
+isolated-harness environment list
+isolated-harness environment inspect drawing-review-v1
+isolated-harness environment update drawing-review-v1
+isolated-harness environment update --all
+isolated-harness environment verify drawing-review-v1
 ```
 
-Use `isolated-harness runtime list` to inspect available imports. This is for
-Linux-container assets such as an agent-created Python environment and
-Playwright browser bundle; it does not turn them into macOS-native tools. The
-new container sees the runtime at `/workspace/runtime`, while the original
-managed artifact stays read-only.
+Import a compatible Linux runtime from an earlier project once:
+
+```sh
+isolated-harness environment import --name my-tools \
+  --source /path/to/earlier-project/runtime --base drawing-review-v1
+isolated-harness codex --workspace /path/to/new-project --environment my-tools
+```
+
+Existing managed imports appear automatically in `environment list`. Updates
+are verified before selection; running sessions retain their previous revision.
+Environments are writable by default: dependencies installed under the prepared
+runtime are saved when the session closes and reused by later sessions.
+Use `--environment-mode readonly` for a fixed session, or
+`environment mode my-tools readonly` to change the environment's default.
+One writable session per environment is allowed alongside readonly sessions.
+Use `environment list --json` for scripts. See [environment management](ENVIRONMENTS.md)
+for updates from a new specification/source, removal and cache reuse.
 
 ## Open Codex in a project
 

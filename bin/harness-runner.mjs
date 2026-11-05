@@ -8,11 +8,11 @@ import { inspectHostCodexLogin } from '../src/credentials/hostCodex.mjs';
 import { buildCodexContainerPlan } from '../src/adapters/codex.mjs';
 import { defaultStateRoot, startCodexRun } from '../src/run.mjs';
 import { resolveCapabilities } from '../src/capabilities.mjs';
-import { buildEnvironment, listEnvironmentPresets, listEnvironments, presetEnvironmentSpec, resetEnvironment, verifyEnvironment } from '../src/environments.mjs';
-import { importRuntime, listRuntimes } from '../src/runtimes.mjs';
+import { buildEnvironment, listEnvironmentPresets, listEnvironments, presetEnvironmentSpec, resolveEnvironment } from '../src/environments.mjs';
 import { buildImage, codexVersionPattern } from '../src/images.mjs';
 import { listHarnesses, prepareHarness, registerHarness } from '../src/harnesses.mjs';
 import { runHarness } from '../src/generic-harness.mjs';
+import { importEnvironment, removeEnvironment, setEnvironmentMode, updateEnvironment, verifyAndRecordEnvironment } from '../src/environment-manager.mjs';
 
 const [command, subcommand, ...arguments_] = process.argv.slice(2);
 const usage = `Usage:
@@ -22,15 +22,23 @@ const usage = `Usage:
   harness-runner environment build --preset <name> [--runtime-source <directory>]
   harness-runner environment presets
   harness-runner environment prebuild [preset ...]
-  harness-runner environment list
+  harness-runner environment list [--json]
+  harness-runner environment inspect <name> [--json]
+  harness-runner environment mode <name> writable|readonly
+  harness-runner environment import --name <name> --source <directory> [--base <environment>]
+  harness-runner environment update <name> [--spec <file>]
+  harness-runner environment update <name> --source <directory>
+  harness-runner environment update --all
+  harness-runner environment update <name> --pull
   harness-runner environment verify <name>
   harness-runner environment reset <name>
+  harness-runner environment remove <name>
   harness-runner runtime import --name <name> --source <directory> [--with-cache]
   harness-runner runtime list
   harness-runner harness list
   harness-runner harness update <id> [--version <version>] [--image <image>]
   harness-runner harness register --id <id> --package <npm-package> --command <executable>
-  harness-runner harness run <id> --workspace <directory> [--environment <name>] [--offline] [--no-auto-update] [--harness-version <version>] [-- <args...>]
+  harness-runner harness run <id> --workspace <directory> [--environment <name>] [--environment-mode writable|readonly] [--offline] [--no-auto-update] [--harness-version <version>] [-- <args...>]
   harness-runner chat send <chat-id> <workspace-directory> <message...>
   harness-runner chat inspect <chat-id>`;
 const emit = event => process.stdout.write(`${JSON.stringify(event)}\n`);
@@ -73,10 +81,31 @@ function runtimeImportOptions(args) {
     if (args[index] === '--name') options.name = args[++index];
     else if (args[index] === '--source') options.source = args[++index];
     else if (args[index] === '--with-cache') options.includeCache = true;
+    else if (args[index] === '--base') options.baseEnvironment = args[++index];
     else throw new Error(usage);
   }
   if (!options.name || !options.source) throw new Error(usage);
   return options;
+}
+function environmentUpdateOptions(args) {
+  const options = { all: false };
+  for (let index = 0; index < args.length; index++) {
+    if (args[index] === '--all') options.all = true;
+    else if (args[index] === '--pull') options.pull = true;
+    else if (args[index] === '--spec' && args[index + 1]) options.specPath = args[++index];
+    else if (args[index] === '--source' && args[index + 1]) options.source = args[++index];
+    else if (!args[index].startsWith('-') && !options.name) options.name = args[index];
+    else throw new Error(usage);
+  }
+  if (Boolean(options.name) === options.all || (options.all && (options.specPath || options.source))) throw new Error(usage);
+  return options;
+}
+function printEnvironments(environments) {
+  const rows = environments.map(item => [item.name, String(item.revision ?? 1), item.mode ?? 'writable', item.status ?? 'ready',
+    item.inventory?.packages ? item.inventory.packages.length + ' Python packages' + (item.inventory.npmPackages?.length ? ', ' + item.inventory.npmPackages.length + ' npm tools' : '') + (item.inventory.browsers.length ? ', ' + item.inventory.browsers.join(', ') : '') : item.runtime ? 'Imported tools' : [...item.spec.pip, ...item.spec.playwright].join(', ') || item.spec.apt.join(', ') || 'Base tools']);
+  const widths = [0, 1, 2, 3].map(column => Math.max(...rows.map(row => row[column].length), ['NAME', 'REVISION', 'MODE', 'STATE'][column].length) + 2);
+  console.log(['NAME', 'REVISION', 'MODE', 'STATE', 'TOOLS'].map((cell, i) => widths[i] ? cell.padEnd(widths[i]) : cell).join(''));
+  for (const row of rows) console.log(row.map((cell, i) => widths[i] ? cell.padEnd(widths[i]) : cell).join(''));
 }
 function harnessOptions(args) {
   const options = { args: [] };
@@ -87,7 +116,7 @@ function harnessOptions(args) {
     if (value === '--offline') options.offline = true;
     else if (value === '--no-auto-update') options.autoUpdate = false;
     else {
-      const fields = { '--id': 'id', '--workspace': 'workspace', '--environment': 'environmentName', '--image': 'image', '--version': 'version', '--harness-version': 'version', '--package': 'package', '--command': 'command' };
+      const fields = { '--id': 'id', '--workspace': 'workspace', '--environment': 'environmentName', '--environment-mode': 'environmentMode', '--image': 'image', '--version': 'version', '--harness-version': 'version', '--package': 'package', '--command': 'command' };
       if (!fields[value] || !args[index + 1] || args[index + 1].startsWith('--')) throw new Error(usage);
       options[fields[value]] = args[++index];
     }
@@ -114,6 +143,7 @@ try {
     emit({ type: 'image_built', ...base });
     if (subcommand === 'update') {
       for (const environment of await listEnvironments()) {
+        if (environment.runtime) continue;
         if (environment.spec?.baseImage !== base.image) continue;
         const { source: _source, trustedCaFile: ca, ...spec } = environment.spec;
         if (environment.trust === 'explicit-file') throw new Error(`Environment ${environment.name} uses an explicit CA. Rebuild it with its original --spec file.`);
@@ -137,17 +167,49 @@ try {
       emit({ type: 'environment_built', ...(await buildEnvironment(specPath)) });
     }
   }
-  else if (command === 'environment' && subcommand === 'list') emit({ type: 'environments', environments: await listEnvironments() });
+  else if ((command === 'environment' || command === 'runtime') && subcommand === 'list') {
+    if (arguments_.some(value => value !== '--json')) throw new Error(usage);
+    if (command === 'runtime') console.error('Runtime management is now part of environment management. Use environment list.');
+    const environments = await listEnvironments();
+    if (arguments_.includes('--json')) emit({ type: 'environments', environments });
+    else printEnvironments(environments);
+  }
+  else if (command === 'environment' && subcommand === 'inspect') {
+    const [name, ...flags] = arguments_;
+    if (!name || flags.some(value => value !== '--json')) throw new Error(usage);
+    const environment = await resolveEnvironment(name);
+    if (flags.includes('--json')) emit({ type: 'environment', ...environment });
+    else {
+      console.log(`Environment: ${environment.name}\nRevision: ${environment.revision ?? 1}\nMode: ${environment.mode ?? 'writable'}\nState: ${environment.status ?? 'ready'}\nPlatform: ${environment.platform ?? 'local'}\nPackages: ${(environment.inventory?.packages?.map(p => p.name + '==' + p.version).join(', ') ?? environment.spec.pip.join(', ')) || 'inspect with environment verify'}\nNpm tools: ${environment.inventory?.npmPackages?.map(p => p.name + '@' + p.version).join(', ') || 'none'}\nBrowsers: ${(environment.inventory?.browsers ?? environment.spec.playwright).join(', ') || 'none'}\nUpdated: ${environment.builtAt}\nExecution image: ${environment.image}`);
+    }
+  }
+  else if ((command === 'environment' || command === 'runtime') && subcommand === 'import') {
+    if (command === 'runtime') console.error('Runtime import is now environment import.');
+    emit({ type: 'environment_imported', ...(await importEnvironment(runtimeImportOptions(arguments_))) });
+  }
+  else if (command === 'environment' && subcommand === 'mode') {
+    if (arguments_.length !== 2) throw new Error(usage);
+    const environment = await setEnvironmentMode(arguments_[0], arguments_[1]);
+    emit({ type: 'environment_mode', name: environment.name, mode: environment.mode });
+  }
+  else if (command === 'environment' && subcommand === 'update') {
+    const options = environmentUpdateOptions(arguments_);
+    const names = options.all ? (await listEnvironments()).map(item => item.name) : [options.name];
+    const updates = new Map();
+    for (const name of names) {
+      if (updates.has(name)) continue;
+      const result = await updateEnvironment(name, { specPath: options.specPath, source: options.source, pull: options.pull, updates });
+      emit({ type: 'environment_updated', ...result });
+    }
+  }
   else if (command === 'environment' && subcommand === 'verify') {
     if (!arguments_[0] || arguments_.length !== 1) throw new Error(usage);
-    emit({ type: 'environment_verified', ...(await verifyEnvironment(arguments_[0])) });
+    emit({ type: 'environment_verified', ...(await verifyAndRecordEnvironment(arguments_[0])) });
   }
-  else if (command === 'environment' && subcommand === 'reset') {
+  else if (command === 'environment' && ['reset', 'remove'].includes(subcommand)) {
     if (!arguments_[0] || arguments_.length !== 1) throw new Error(usage);
-    emit({ type: 'environment_reset', ...(await resetEnvironment(arguments_[0])) });
+    emit({ type: 'environment_removed', ...(await removeEnvironment(arguments_[0])) });
   }
-  else if (command === 'runtime' && subcommand === 'import') emit({ type: 'runtime_imported', ...(await importRuntime(runtimeImportOptions(arguments_))) });
-  else if (command === 'runtime' && subcommand === 'list') emit({ type: 'runtimes', runtimes: await listRuntimes() });
   else if (command === 'chat' && subcommand === 'send') {
     const [chatId, workspace, ...messageParts] = arguments_;
     const task = messageParts.join(' ').trim();

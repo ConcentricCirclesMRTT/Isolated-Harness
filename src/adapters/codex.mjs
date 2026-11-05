@@ -1,4 +1,5 @@
 import { RunnerValidationError } from '../errors.mjs';
+import { fileURLToPath } from 'node:url';
 
 export function buildCodexContainerPlan({ image, mounts, workingDirectory, sessionCodexHome, profile = 'contained', task, user = '1000:1000', networkEnvironment = {}, trustedCa = false, resumeThreadId, persistentChat = false, harnessSession }) {
   const workspace = mounts.find(mount => mount.containerPath === workingDirectory && mount.mode === 'rw');
@@ -30,7 +31,7 @@ export function buildCodexContainerPlan({ image, mounts, workingDirectory, sessi
 // real Codex terminal UI; arguments after the contained-harness `--` separator
 // are forwarded untouched so new Codex CLI functionality does not require the
 // runner to reimplement it.
-export function buildCodexInteractivePlan({ image, mounts, workingDirectory, codexHomePath, authProjectionPath, agentInstructionsPath, profile = 'contained', user = '1000:1000', networkEnvironment = {}, trustedCa = false, workspaceRuntime = false, runtimePath, runtimeWritable = false, codexArgs = [], tty = true, harnessSession }) {
+export function buildCodexInteractivePlan({ image, mounts, workingDirectory, codexHomePath, authProjectionPath, agentInstructionsPath, profile = 'contained', user = '1000:1000', networkEnvironment = {}, trustedCa = false, workspaceRuntime = false, runtimePath, runtimeWritable = false, codexArgs = [], tty = true, harnessSession, environmentSession }) {
   const workspace = mounts.find(mount => mount.containerPath === workingDirectory && mount.mode === 'rw');
   if (!workspace) throw new RunnerValidationError('WORKING_DIRECTORY_NOT_WRITABLE', 'workingDirectory must be the destination of a declared rw mount.');
   if (profile !== 'contained' && profile !== 'offline') throw new RunnerValidationError('ISOLATION_PROFILE_INVALID', `Unsupported profile: ${profile}`);
@@ -42,7 +43,8 @@ export function buildCodexInteractivePlan({ image, mounts, workingDirectory, cod
   if (profile !== 'offline') for (const [key, value] of Object.entries(networkEnvironment)) dockerArgs.push('--env', `${key}=${value}`);
   if (trustedCa) dockerArgs.push('--env', `SSL_CERT_FILE=${codexHomePath}/trusted-ca.pem`);
   for (const mount of mounts) dockerArgs.push('--mount', `type=bind,src=${mount.hostPath},dst=${mount.containerPath}${mount.mode === 'ro' ? ',readonly' : ''}`);
-  if (runtimePath) dockerArgs.push('--mount', `type=bind,src=${runtimePath},dst=/run/managed-runtime${runtimeWritable ? '' : ',readonly'}`, '--env', 'ISOLATED_HARNESS_MANAGED_RUNTIME=/run/managed-runtime', '--tmpfs', '/workspace/runtime:rw,noexec,nosuid,nodev,mode=1777,size=16m');
+  if (environmentSession?.direct) dockerArgs.push(...environmentSession.mounts, '--mount', `type=bind,src=${fileURLToPath(new URL('../runtime-entrypoint.sh', import.meta.url))},dst=/run/environment-entrypoint.sh,readonly`, '--entrypoint', 'sh');
+  else if (runtimePath) dockerArgs.push('--mount', `type=bind,src=${runtimePath},dst=/run/managed-runtime${runtimeWritable ? '' : ',readonly'}`, '--env', 'ISOLATED_HARNESS_MANAGED_RUNTIME=/run/managed-runtime', '--tmpfs', '/workspace/runtime:rw,noexec,nosuid,nodev,mode=1777,size=16m', '--mount', `type=bind,src=${fileURLToPath(new URL('../runtime-entrypoint.sh', import.meta.url))},dst=/run/environment-entrypoint.sh,readonly`, '--entrypoint', 'sh');
   else if (workspaceRuntime) dockerArgs.push('--tmpfs', '/workspace/runtime:rw,noexec,nosuid,nodev,mode=1777,size=16m');
   const runtimeMode = runtimePath ? (runtimeWritable ? 'managed-writable' : 'managed-readonly') : workspaceRuntime ? 'environment-image' : 'none';
   dockerArgs.push('--env', `ISOLATED_HARNESS_RUNTIME_MODE=${runtimeMode}`);
@@ -56,6 +58,6 @@ export function buildCodexInteractivePlan({ image, mounts, workingDirectory, cod
   // Codex full access inside that container by default, so normal file edits
   // do not stop for approval prompts while the host remains isolated.
   if (harnessSession) dockerArgs.push(...harnessSession.dockerArgs);
-  dockerArgs.push(image, ...(harnessSession?.command ?? ['codex']), '--cd', workingDirectory, '--dangerously-bypass-approvals-and-sandbox', ...codexArgs);
+  dockerArgs.push(image, ...(runtimePath || environmentSession?.direct ? ['/run/environment-entrypoint.sh'] : []), ...(harnessSession?.command ?? ['codex']), '--cd', workingDirectory, '--dangerously-bypass-approvals-and-sandbox', ...codexArgs);
   return { runtime: 'docker', dockerArgs, environment: { CODEX_HOME: codexHomePath, HOME: codexHomePath, proxy: profile === 'offline' ? 'disabled' : Object.keys(networkEnvironment).length ? 'host-configured' : 'not-configured', workspaceRuntime: runtimePath ? (runtimeWritable ? 'managed-writable' : 'managed-readonly') : workspaceRuntime ? 'prebuilt' : 'not-mounted' }, mountCount: mounts.length + 1 + (agentInstructionsPath ? 1 : 0), profile };
 }

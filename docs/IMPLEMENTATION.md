@@ -1,9 +1,26 @@
 # Isolated Harness — Implementation Status
 
 Status: **Active implementation record**  
-Last updated: **2026-10-29**
+Last updated: **2026-11-05**
 
 ## Implemented
+
+- Unified environment inventory and selection for prepared images and imported
+  Linux tool bundles, with metadata-only adoption of existing runtime imports.
+- Environment inspect/import/update/remove commands, human-readable listings
+  and explicit JSON output. Removal markers prevent adopted imports returning.
+- Explicit toolset refresh bypasses completed snapshots while retaining
+  download caches and package constraints. Imported updates create new tool
+  revisions. Both publish only after offline verification.
+- Writable environments by default, persistent readonly/writable policy and
+  per-session overrides for Codex and generic Harness launchers. Dependency
+  changes publish a verified revision on session close; unchanged sessions
+  retain their revision. Readers keep their original snapshot and a write
+  lease prevents conflicting installs or maintenance.
+- Prepared image tools are exported once into cached local seeds. Writable
+  sessions clone saved tools with filesystem copy-on-write where available;
+  pip/npm download caches are shared independently of published tool revisions.
+
 
 - Automatic Harness program releases are independent of fallback images and
   runtime dependencies. Startup/hourly checks, the in-container `codex update`
@@ -23,8 +40,9 @@ Last updated: **2026-10-29**
   download caches. All presets expose the same temporary runtime path.
 - Environment promotion requires an offline Python-import/browser-launch/
   Codex-version probe. Failed replacements retain the previous selected image.
-- Imported runtimes use content digests and require new names for changed
-  artifacts. Managed overrides also set the matching Python `PATH`.
+- Imported toolsets use content digests and verified revisions under one
+  environment name. Session mounts set Python `PATH`, npm prefix and browser
+  destination to the selected toolset.
 
 - Versioned JSON `RunSpec`, preflight, non-mutating Docker plan, image build,
   and streamed `run` lifecycle for the `codex-cli` adapter.
@@ -54,6 +72,16 @@ Last updated: **2026-10-29**
   a private temporary file mount.
 
 ## Live acceptance evidence
+
+On 2026-11-05, a writable session based on the cached analysis environment
+installed a local Python wheel and npm CLI with network disabled. Closing the
+session verified and published revision 2. A new offline readonly container
+imported the Python module and ran the npm CLI, and a write into its tool
+directory failed as expected. The test used temporary managed storage and left
+the user's registered environments unchanged.
+Offline launcher checks also opened Codex CLI and Claude Code with writable
+defaults, then Claude with a readonly override. Version-only sessions left the
+environment revision unchanged. All 51 automated tests passed.
 
 Automatic-upgrade acceptance: the container's npm upgrade route upgraded an
 existing Codex CLI `0.153.4` installation to `0.165.0`; the new version ran in

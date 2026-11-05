@@ -23,6 +23,7 @@ test('tells Codex to reuse a prepared environment runtime rather than download i
   assert.match(guide, /Runtime mode: \*\*environment-image\*\*/);
   assert.match(guide, /Runtime path: \*\*\/workspace\/runtime\*\*/);
   assert.match(guide, /Prefer the prepared runtime for Python, virtualenv, Playwright, browsers, and image\/PDF dependencies/);
-  assert.match(guide, /Do not recreate the environment unless the user explicitly requests it/);
+  assert.match(guide, /This environment is writable/);
+  assert.match(guide, /saved for later sessions/);
   assert.match(guide, /Existing project instructions:[\s\S]*Keep sources/);
 });

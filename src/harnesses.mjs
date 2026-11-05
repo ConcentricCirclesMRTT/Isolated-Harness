@@ -169,7 +169,7 @@ export async function createHarnessSession({ id = 'codex-cli', image, stateRoot 
   await mkdir(bin);
   await copyFile(fileURLToPath(new URL('./harness-client.mjs', import.meta.url)), join(directory, 'client.mjs'));
   await save(join(directory, 'session.json'), { id, command: program.command, package: program.package, release: version === 'latest' ? null : program.release, offline, programRoot: programMount });
-  for (const command of [program.command, 'harness-update', 'npm']) await writeFile(join(bin, command), `#!/bin/sh\nexec node ${controlMount}/client.mjs ${command} "$@"\n`, { mode: 0o755 });
+  for (const command of [program.command, 'harness-update', 'npm']) await writeFile(join(bin, command), `#!/bin/sh\nexec /usr/local/bin/node ${controlMount}/client.mjs ${command} "$@"\n`, { mode: 0o755 });
   let busy;
   let stopped = false;
   const poll = async () => {
@@ -207,7 +207,7 @@ export async function createHarnessSession({ id = 'codex-cli', image, stateRoot 
   return {
     program, directory,
     dockerArgs: ['--mount', `type=bind,src=${program.root},dst=${programMount},readonly`, '--mount', `type=bind,src=${directory},dst=${controlMount}`],
-    command: ['node', `${controlMount}/client.mjs`, program.command],
+    command: ['/usr/local/bin/node', `${controlMount}/client.mjs`, program.command],
     async close() { stopped = true; clearInterval(timer); clearInterval(refreshTimer); await Promise.allSettled([busy, refreshing]); await rm(directory, { recursive: true, force: true }); },
   };
 }

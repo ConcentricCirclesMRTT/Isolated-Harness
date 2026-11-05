@@ -1,6 +1,13 @@
 #!/bin/sh
 set -eu
 runtime=/workspace/runtime
+if [ "${ISOLATED_HARNESS_ENVIRONMENT_DIRECT:-}" = 1 ]; then
+  export VIRTUAL_ENV="$runtime/venv"
+  export npm_config_prefix="$runtime/npm"
+  export PATH="$VIRTUAL_ENV/bin:$npm_config_prefix/bin:$PATH"
+  export PLAYWRIGHT_BROWSERS_PATH="$runtime/browsers"
+  exec "$@"
+fi
 managed=${ISOLATED_HARNESS_MANAGED_RUNTIME:-}
 image_python=/opt/isolated-harness/python
 if [ -n "$managed" ]; then

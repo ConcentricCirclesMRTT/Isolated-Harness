@@ -78,19 +78,21 @@ host-wide agent-state directory into a user run.
 Use these checks before enabling the UI option:
 
 ```sh
-node bin/contained-harness.mjs runtime list
+node bin/contained-harness.mjs environment list
 node bin/contained-harness.mjs codex --workspace /srv/engineering/project-a -- --version
 ```
 
 To reuse a compatible runtime built by an earlier workspace, import it once:
 
 ```sh
-node bin/contained-harness.mjs runtime import \
+node bin/contained-harness.mjs environment import \
   --name drawing-runtime \
   --source /srv/engineering/previous-project/runtime
 ```
 
-Then select it per run with `--runtime drawing-runtime`. The managed copy is
-read-only and lives outside the new project workspace. See
+Then select it per run with `--environment drawing-runtime`. Managed tools live
+outside the new project workspace. Sessions are writable by default and save
+verified revisions on close; set `environment mode drawing-runtime readonly`
+for a shared toolset that users should open read-only by default. See
 [Custom environments](ENVIRONMENTS.md) for the runtime content contract and
 the cache policy.

@@ -8,6 +8,7 @@ import { RunnerValidationError } from './errors.mjs';
 import { defaultStateRoot } from './run.mjs';
 import { readMacOsTrustBundle, resolveHostProxy } from './network.mjs';
 import { dockerOutput, inspectImage } from './images.mjs';
+import { lockEnvironment } from './environment-lock.mjs';
 
 const environmentName = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const imageName = /^[a-z0-9][a-z0-9._/@:+-]{0,255}$/i;
@@ -74,11 +75,12 @@ export function environmentManifestPath(name, stateRoot = defaultStateRoot()) {
   return join(environmentDirectory(stateRoot), `${name}.json`);
 }
 
-export function renderEnvironmentDockerfile(spec, { includeTrustedCa = Boolean(spec.trustedCaFile), bundledRuntime = false, runtimeImage, repairBrowsers = false, baseImage = spec.baseImage } = {}) {
+export function renderEnvironmentDockerfile(spec, { includeTrustedCa = Boolean(spec.trustedCaFile), bundledRuntime = false, runtimeImage, repairBrowsers = false, baseImage = spec.baseImage, refresh = false } = {}) {
   const apt = [...spec.apt, ...(spec.pip.length && !spec.pythonVersion ? ['python3', 'python3-venv'] : []), ...(spec.pip.length || includeTrustedCa ? ['ca-certificates'] : [])];
   const separateCodex = spec.baseImage === 'codex-cli:local';
   const lines = [...(separateCodex ? [`FROM ${baseImage} AS isolated-harness-codex`] : []), ...(!runtimeImage && spec.pythonVersion ? [`FROM python:${spec.pythonVersion}-slim-bookworm AS isolated-harness-python`] : []), `FROM ${runtimeImage ?? (separateCodex ? 'node:22-bookworm-slim' : baseImage)} AS isolated-harness-dependencies`, 'USER root', 'ARG TARGETOS', 'ARG TARGETARCH'];
   if (!runtimeImage) {
+    if (refresh) lines.push('RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes && rm -rf /var/lib/apt/lists/*');
     if (spec.packageMirror === 'tuna' && apt.length) lines.push('RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*');
     if (includeTrustedCa && spec.packageMirror === 'tuna') lines.push('COPY trusted-ca.pem /usr/local/share/ca-certificates/isolated-harness.crt', 'RUN update-ca-certificates');
     if (spec.packageMirror === 'tuna') lines.push("RUN for source in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do [ -f \"$source\" ] || continue; sed -i -E 's#https?://deb.debian.org/debian([[:space:]]|$)#https://mirrors.tuna.tsinghua.edu.cn/debian\\1#g' \"$source\"; done", 'ENV PIP_INDEX_URL=https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple');
@@ -117,9 +119,17 @@ function savedSpec(manifest) {
   return parseEnvironmentSpec(raw);
 }
 
-export async function buildEnvironment(specPath, { runtimeSource, stateRoot = defaultStateRoot(), spawnProcess = spawn, resolveProxy = resolveHostProxy, readTrustBundle = readMacOsTrustBundle } = {}) {
+export async function buildEnvironment(specPath, options = {}) {
+  const stateRoot = options.stateRoot ?? defaultStateRoot();
+  const spec = await loadEnvironmentSpec(specPath);
+  const release = options.lockHeld ? null : await lockEnvironment(spec.name, { stateRoot });
+  try { return await buildEnvironmentLocked(specPath, { ...options, stateRoot }); }
+  finally { if (release) await release(); }
+}
+
+async function buildEnvironmentLocked(specPath, { runtimeSource, refresh = false, pull = false, register = true, stateRoot = defaultStateRoot(), spawnProcess = spawn, resolveProxy = resolveHostProxy, readTrustBundle = readMacOsTrustBundle } = {}) {
   let spec = await loadEnvironmentSpec(specPath);
-  const existing = await listEnvironments({ stateRoot });
+  const existing = await listEnvironmentRecords({ stateRoot });
   const previous = existing.find(item => item.name === spec.name);
   // Preserve an existing browser seed across ordinary rebuilds. The final
   // image uses its declared Python packages, never the seed's older virtualenv.
@@ -136,6 +146,10 @@ export async function buildEnvironment(specPath, { runtimeSource, stateRoot = de
     runtimeSource = source;
   }
   const base = await inspectImage(spec.baseImage, { spawnProcess });
+  if (refresh && pull && spec.baseImage === 'codex-cli:local') {
+    await dockerOutput(['pull', 'node:22-bookworm-slim'], { spawnProcess });
+    if (spec.pythonVersion) await dockerOutput(['pull', `python:${spec.pythonVersion}-slim-bookworm`], { spawnProcess });
+  }
   const context = await mkdtemp(join(tmpdir(), 'isolated-harness-environment-'));
   try {
     const proxy = await resolveProxy();
@@ -144,18 +158,21 @@ export async function buildEnvironment(specPath, { runtimeSource, stateRoot = de
     const trustDigest = trustBundle ? createHash('sha256').update(trustBundle).digest('hex') : null;
     const dependencies = dependencyDigest(spec);
     const runtimeDigest = hash({ dependencies, platform: base.platform });
-    const identity = { baseImageId: base.id, platform: base.platform, trustDigest };
+    const inputs = { baseImageId: base.id, platform: base.platform, trustDigest };
+    const inputDigest = environmentDigest(spec, inputs);
+    const identity = refresh ? { ...inputs, refreshRevision: randomUUID() } : inputs;
     // A failed replacement must never overwrite the tag selected by an older
     // manifest, even when inputs are identical (e.g. an unpinned rebuild).
     const image = `${environmentImage(spec, identity)}-${randomUUID().slice(0, 8)}`;
     const digest = environmentDigest(spec, identity);
-    if (previous?.digest === digest && previous.runtimeImage) {
+    if (!refresh && (previous?.inputDigest ?? previous?.digest) === inputDigest && previous.runtimeImage) {
       const available = await inspectImage(previous.image, { spawnProcess }).catch(() => null);
       if (available && (!previous.imageId || available.id === previous.imageId)) return { ...previous, reused: true };
     }
     let runtimeImage;
     let repairBrowsers = false;
     for (const candidate of existing) {
+      if (refresh || candidate.runtime) continue;
       let candidateSpec;
       try { candidateSpec = savedSpec(candidate); } catch { continue; }
       if (dependencyDigest(candidateSpec) !== dependencies) continue;
@@ -188,10 +205,11 @@ export async function buildEnvironment(specPath, { runtimeSource, stateRoot = de
     if (trustBundle) await writeFile(join(context, 'trusted-ca.pem'), trustBundle, { mode: 0o600 });
     if (runtimeSource && !runtimeImage && spec.playwright.length) await cp(join(runtimeSource, 'browsers'), join(context, 'bundled-runtime/browsers'), { recursive: true, dereference: false });
     await copyFile(fileURLToPath(new URL('./runtime-entrypoint.sh', import.meta.url)), join(context, 'runtime-entrypoint.sh'));
-    await writeFile(join(context, 'Dockerfile'), renderEnvironmentDockerfile(spec, { includeTrustedCa: Boolean(trustBundle), bundledRuntime: Boolean(runtimeSource), runtimeImage, repairBrowsers, baseImage }), { mode: 0o600 });
+    await writeFile(join(context, 'Dockerfile'), renderEnvironmentDockerfile(spec, { includeTrustedCa: Boolean(trustBundle), bundledRuntime: Boolean(runtimeSource), runtimeImage, repairBrowsers, baseImage, refresh }), { mode: 0o600 });
     const runtimeBuildTag = `isolated-harness-runtime-build:${randomUUID()}`;
     const build = async (tag, target) => {
       const args = ['build', '--tag', tag];
+      if (refresh && target) args.push('--no-cache');
       if (target) args.push('--target', target);
       for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY']) if (proxy.environment[key]) args.push('--build-arg', `${key}=${proxy.environment[key]}`);
       args.push('.');
@@ -207,9 +225,12 @@ export async function buildEnvironment(specPath, { runtimeSource, stateRoot = de
     await build(image);
     const built = await inspectImage(image, { spawnProcess });
     const { source: _source, ...manifestSpec } = spec;
-    const manifest = { version: 'v1', name: spec.name, image, imageId: built.id, digest, runtimeContractVersion, runtimeDigest, runtimeImage: runtimeSnapshot, runtimeImageId: snapshot.id, dependencies, baseImageId: base.id, codexVersion: base.codexVersion, platform: base.platform, trustDigest, runtimeReused: Boolean(runtimeImage), spec: { ...manifestSpec, trustedCaFile: spec.trustedCaFile ? basename(spec.trustedCaFile) : null }, builtAt: new Date().toISOString(), proxy: proxy.status, trust };
+    const manifest = { version: 'v1', name: spec.name, mode: previous?.mode ?? 'writable', image, imageId: built.id, digest, inputDigest, revision: (previous?.revision ?? 1) + (previous ? 1 : 0), status: 'ready', refreshed: refresh, runtimeContractVersion, runtimeDigest, runtimeImage: runtimeSnapshot, runtimeImageId: snapshot.id, dependencies, baseImageId: base.id, codexVersion: base.codexVersion, platform: base.platform, trustDigest, runtimeReused: Boolean(runtimeImage), spec: { ...manifestSpec, trustedCaFile: spec.trustedCaFile ? basename(spec.trustedCaFile) : null }, builtAt: new Date().toISOString(), proxy: proxy.status, trust };
     // Publish only after the new image passes the no-network runtime proof.
-    await verifyEnvironmentImage(manifest, { spawnProcess });
+    const proof = await verifyEnvironmentImage(manifest, { stateRoot, spawnProcess });
+    manifest.verifiedAt = proof.verifiedAt;
+    manifest.inventory = proof;
+    if (!register) return manifest;
     await mkdir(environmentDirectory(stateRoot), { recursive: true, mode: 0o700 });
     const destination = environmentManifestPath(spec.name, stateRoot);
     const staging = `${destination}.${process.pid}.${Date.now()}.tmp`;
@@ -221,19 +242,30 @@ export async function buildEnvironment(specPath, { runtimeSource, stateRoot = de
 
 export async function resolveEnvironment(name, { stateRoot = defaultStateRoot() } = {}) {
   const path = environmentManifestPath(name, stateRoot);
+  await migrateEnvironmentImports({ stateRoot });
   let manifest;
   try { manifest = JSON.parse(await readFile(path, 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') reject('ENVIRONMENT_NOT_FOUND', `No built environment named "${name}" exists. Build it first with isolated-harness environment build --spec <file>.`); throw error; }
   if (manifest.version !== 'v1' || typeof manifest.image !== 'string' || !imageName.test(manifest.image)) reject('ENVIRONMENT_MANIFEST_INVALID', `Environment manifest is invalid: ${path}`);
-  return manifest;
+  return { mode: 'writable', ...manifest };
 }
 
-export async function listEnvironments({ stateRoot = defaultStateRoot() } = {}) {
+export async function listEnvironmentRecords({ stateRoot = defaultStateRoot() } = {}) {
   try {
     const files = await readdir(environmentDirectory(stateRoot));
     const manifests = await Promise.all(files.filter(file => file.endsWith('.json')).map(file => readFile(join(environmentDirectory(stateRoot), file), 'utf8').then(JSON.parse)));
-    return manifests.sort((left, right) => left.name.localeCompare(right.name));
+    return manifests.map(manifest => ({ mode: 'writable', ...manifest })).sort((left, right) => left.name.localeCompare(right.name));
   } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+}
+
+async function migrateEnvironmentImports(options) {
+  const { migrateLegacyEnvironments } = await import('./environment-manager.mjs');
+  await migrateLegacyEnvironments(options);
+}
+
+export async function listEnvironments({ stateRoot = defaultStateRoot() } = {}) {
+  await migrateEnvironmentImports({ stateRoot });
+  return listEnvironmentRecords({ stateRoot });
 }
 
 const pythonImportName = requirement => ({ pymupdf: 'fitz', pillow: 'PIL' }[requirement.split('==')[0]] ?? requirement.split('==')[0]);
@@ -250,6 +282,10 @@ export function environmentVerificationScript(spec, { codexVersion } = {}) {
     code.push('from playwright.sync_api import sync_playwright', 'with sync_playwright() as p:');
     for (const browser of spec.playwright) code.push(`    browser = p.${browser}.launch(headless=True)`, '    browser.close()');
   }
+  if (spec.pip.length) {
+    code.push('import importlib.metadata as metadata, json, platform',
+      `print(json.dumps({"packages": [{"name": name, "version": metadata.version(name)} for name in ${JSON.stringify(spec.pip.map(item => item.split('==')[0]))}], "python": platform.python_version()}))`);
+  }
   const checks = ['mkdir -p /tmp/isolated-harness-home', 'export HOME=/tmp/isolated-harness-home'];
   if (spec.workspaceRuntime && spec.pip.length) checks.push('test -L /workspace/runtime/venv', 'test -L /workspace/runtime/python', `test -x ${python}`);
   if (code.length) checks.push(`${python} -c ${shellQuote(code.join('\n'))}`);
@@ -257,7 +293,11 @@ export function environmentVerificationScript(spec, { codexVersion } = {}) {
   return checks.join(' && ');
 }
 
-async function verifyEnvironmentImage(environment, { spawnProcess = spawn } = {}) {
+export async function verifyEnvironmentImage(environment, { stateRoot = defaultStateRoot(), spawnProcess = spawn } = {}) {
+  if (environment.runtime) {
+    const { verifyImportedEnvironment } = await import('./environment-manager.mjs');
+    return verifyImportedEnvironment(environment, { stateRoot, spawnProcess });
+  }
   const spec = savedSpec(environment);
   const workspace = await mkdtemp(join(tmpdir(), 'isolated-harness-runtime-verify-'));
   await chmod(workspace, 0o777);
@@ -276,21 +316,19 @@ async function verifyEnvironmentImage(environment, { spawnProcess = spawn } = {}
     child.stderr?.on('data', value => { stderr += value; });
     const exitCode = await waitForExit(child);
     if (exitCode !== 0) throw new RunnerValidationError('ENVIRONMENT_VERIFY_FAILED', `Environment ${environment.name} is not ready: ${(stderr || stdout || `Docker exited ${exitCode}`).trim().slice(0, 2000)}`);
-    return { verified: true, verifiedAt: new Date().toISOString(), name: environment.name, image: environment.image, digest: environment.digest, codexVersion: environment.codexVersion ?? null, runtimeContractVersion: environment.runtimeContractVersion ?? 'v1', imports, browsers: spec.playwright, network: 'none' };
+    let inventory = {};
+    try { inventory = JSON.parse(stdout.trim().split('\n').at(-1)); } catch {}
+    return { verified: true, verifiedAt: new Date().toISOString(), name: environment.name, image: environment.image, digest: environment.digest, codexVersion: environment.codexVersion ?? null, runtimeContractVersion: environment.runtimeContractVersion ?? 'v1', imports, browsers: spec.playwright, network: 'none', ...inventory };
   } finally { await rm(workspace, { recursive: true, force: true }); }
 }
 
 export async function verifyEnvironment(name, { stateRoot = defaultStateRoot(), spawnProcess = spawn } = {}) {
-  return verifyEnvironmentImage(await resolveEnvironment(name, { stateRoot }), { spawnProcess });
+  return verifyEnvironmentImage(await resolveEnvironment(name, { stateRoot }), { stateRoot, spawnProcess });
 }
 
-export async function resetEnvironment(name, { stateRoot = defaultStateRoot(), spawnProcess = spawn } = {}) {
-  const manifest = await resolveEnvironment(name, { stateRoot });
-  const child = spawnProcess('docker', ['image', 'rm', manifest.image], { stdio: 'inherit' });
-  const exitCode = await waitForExit(child);
-  if (exitCode !== 0) throw new Error(`Docker environment reset exited ${exitCode}`);
-  await rm(environmentManifestPath(name, stateRoot), { force: true });
-  return { name, image: manifest.image, reset: true };
+export async function resetEnvironment(name, options = {}) {
+  const { removeEnvironment } = await import('./environment-manager.mjs');
+  return removeEnvironment(name, options);
 }
 
 export function presetDirectory() { return fileURLToPath(new URL('../presets/', import.meta.url)); }

@@ -10,8 +10,8 @@ import { planMounts } from './mounts.mjs';
 import { readMacOsTrustBundle, resolveHostProxy } from './network.mjs';
 import { defaultStateRoot } from './run.mjs';
 import { resolveEnvironment } from './environments.mjs';
-import { resolveRuntime } from './runtimes.mjs';
 import { createHarnessSession } from './harnesses.mjs';
+import { prepareEnvironmentSession } from './environment-session.mjs';
 
 const skillName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
 const hostCodexHome = ({ env = process.env, home = homedir() } = {}) => resolve(env.CODEX_HOME ?? join(home, '.codex'));
@@ -87,23 +87,25 @@ async function refreshInteractiveRegistration({ previous, skills, configPath, se
   return { skills: registeredSkills ?? { mode: 'none', skills: [] }, config: registeredConfig ?? null };
 }
 
-export function renderRuntimeAgentGuide({ environment, runtime, runtimeWritable, workspaceRuntime, existing = '' }) {
+export function renderRuntimeAgentGuide({ environment, runtime, runtimeWritable, workspaceRuntime, environmentAccess = 'writable', existing = '' }) {
   const runtimeMode = runtime ? (runtimeWritable ? 'managed-writable' : 'managed-readonly') : workspaceRuntime ? 'environment-image' : 'none';
   const lines = [
-    '# Isolated Harness runtime contract',
+    '# Isolated Harness environment contract',
     '',
     'This file is generated for the current isolated Codex session. It is mounted read-only at `/workspace/AGENTS.md` and is not written into the host workspace.',
     '',
     `- Runtime mode: **${runtimeMode}**`,
     `- Runtime path: **${runtimeMode === 'none' ? 'not mounted' : '/workspace/runtime'}**`,
     environment ? `- Environment image: **${environment.name}** (${environment.image}, digest ${environment.digest})` : '- Environment image: none selected',
-    runtime ? `- Managed runtime: **${runtime.name}** (digest ${runtime.digest})` : '- Managed runtime: none selected',
+    runtime ? `- Environment tool bundle: **${runtime.name}** (digest ${runtime.digest})` : '- Environment tool bundle: supplied by the execution image',
     runtime ? `- Prepared entries: ${runtime.entries.join(', ')}` : workspaceRuntime ? '- Prepared entries come from the environment image.' : '- No prepared runtime was selected for this session.',
+    '',
+    `- Environment access: **${environmentAccess}**`,
     '',
     'Runtime policy:',
     '- Harness program upgrades are enabled independently of runtime dependencies. Use `codex update`, `harness-update`, or the official npm global update command; the session broker installs and verifies a new program release without rebuilding this environment. Offline or pinned-version sessions cannot download updates.',
     runtimeMode === 'none' ? '- Do not assume that Python, Playwright, browsers, or image/PDF packages are preinstalled. Report missing dependencies before downloading them.' : '- Prefer the prepared runtime for Python, virtualenv, Playwright, browsers, and image/PDF dependencies.',
-    runtimeMode === 'managed-readonly' ? '- The managed runtime is read-only. Do not modify it, reinstall into it, or replace it. Use a project-local temporary directory only when explicitly requested.' : runtimeMode === 'managed-writable' ? '- This managed runtime is shared and writable only because the user explicitly enabled it. Reuse existing packages, avoid destructive changes, and do not run concurrent sessions against it.' : '- Do not recreate the environment unless the user explicitly requests it.',
+    environmentAccess === 'writable' ? '- This environment is writable. Install needed Python packages, npm tools and browsers in the prepared environment. Changes are verified and saved for later sessions when this session closes.' : '- This environment is read-only. Open a writable environment session or use environment update to change its dependencies.',
     '- The host workspace is directly mounted at `/workspace`; files created there are real project files and must be treated as user data.',
     '',
   ];
@@ -111,29 +113,17 @@ export function renderRuntimeAgentGuide({ environment, runtime, runtimeWritable,
   return `${lines.join('\n')}\n`;
 }
 
-async function writeRuntimeAgentGuide({ workspace, destination, environment, runtime, runtimeWritable, workspaceRuntime }) {
+async function writeRuntimeAgentGuide({ workspace, destination, environment, runtime, runtimeWritable, workspaceRuntime, environmentAccess }) {
   let existing = '';
   try { existing = await readFile(join(workspace, 'AGENTS.md'), 'utf8'); } catch {}
-  const guide = renderRuntimeAgentGuide({ environment, runtime, runtimeWritable, workspaceRuntime, existing });
+  const guide = renderRuntimeAgentGuide({ environment, runtime, runtimeWritable, workspaceRuntime, environmentAccess, existing });
   await writeFile(destination, guide, { mode: 0o600 });
 }
 
-async function acquireWritableRuntime(runtime, sessionId) {
-  const lockPath = `${runtime.path}.lock`;
-  try { await mkdir(lockPath, { mode: 0o700 }); }
-  catch (error) {
-    if (error.code === 'EEXIST') throw new RunnerValidationError('RUNTIME_BUSY', `Managed runtime "${runtime.name}" is already in use for writing. Wait for that session to finish or remove its stale lock: ${lockPath}`);
-    throw error;
-  }
-  await writeFile(join(lockPath, 'owner.json'), `${JSON.stringify({ runtime: runtime.name, sessionId: sessionId ?? null, startedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
-  return () => rm(lockPath, { recursive: true, force: true });
-}
-
-export async function startInteractiveCodex({ workspace, skills = [], configPath, sessionId, profile = 'contained', image = 'codex-cli:local', environmentName, runtimeName, runtimeWritable = false, codexArgs = [], autoUpdate = true, harnessVersion = 'latest', stateRoot = defaultStateRoot(), tty = Boolean(process.stdin.isTTY && process.stdout.isTTY), spawnProcess = spawn } = {}) {
+export async function startInteractiveCodex({ workspace, skills = [], configPath, sessionId, profile = 'contained', image = 'codex-cli:local', environmentName, runtimeName, runtimeWritable = false, environmentMode, codexArgs = [], autoUpdate = true, harnessVersion = 'latest', stateRoot = defaultStateRoot(), tty = Boolean(process.stdin.isTTY && process.stdout.isTTY), spawnProcess = spawn } = {}) {
   if (!workspace) throw new RunnerValidationError('INTERACTIVE_WORKSPACE_REQUIRED', '--workspace is required.');
   if (sessionId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(sessionId)) throw new RunnerValidationError('INTERACTIVE_SESSION_INVALID', '--session must be a safe non-empty identifier.');
   if (environmentName && image !== 'codex-cli:local') throw new RunnerValidationError('INTERACTIVE_ENVIRONMENT_IMAGE_CONFLICT', 'Use either --environment or --image, not both.');
-  if (runtimeWritable && !runtimeName) throw new RunnerValidationError('RUNTIME_WRITE_REQUIRES_RUNTIME', '--runtime-write requires --runtime <name>.');
   const mounts = await planMounts([{ hostPath: workspace, containerPath: '/workspace', mode: 'rw' }], { runnerStateRoot: stateRoot });
   const hostWorkspace = mounts[0].hostPath;
   const workspaceCodexHome = projectCodexHome(hostWorkspace, sessionId);
@@ -145,7 +135,7 @@ export async function startInteractiveCodex({ workspace, skills = [], configPath
   if (login.status !== 'available') throw new RunnerValidationError('HOST_LOGIN_UNAVAILABLE', 'Log in to Codex on the host before opening an isolated Codex CLI.');
   const projectionRoot = join(stateRoot, 'credential-projections', randomUUID());
   const privateAuthHome = join(projectionRoot, 'codex-home');
-  let releaseRuntimeLock;
+  let environmentSession;
   let createdRuntimeMountpoint = false;
   let harnessSession;
   await mkdir(workspaceCodexHome, { recursive: true, mode: 0o700 });
@@ -163,37 +153,39 @@ export async function startInteractiveCodex({ workspace, skills = [], configPath
       const trustBundle = await readMacOsTrustBundle();
       if (trustBundle) { await writeFile(join(workspaceCodexHome, 'trusted-ca.pem'), trustBundle, { mode: 0o600 }); trustedCa = true; }
     }
-    const environment = environmentName ? await resolveEnvironment(environmentName, { stateRoot }) : null;
-    let runtime = null;
-    if (runtimeName) {
-      try { runtime = await resolveRuntime(runtimeName, { stateRoot }); }
-      catch (error) {
-        if (error?.code === 'RUNTIME_NOT_FOUND') throw new RunnerValidationError(error.code, `${error.message} If you want the environment's built-in runtime, omit --runtime; it is already available inside the selected environment image.`);
-        throw error;
-      }
+    const selectedEnvironmentName = runtimeName ?? environmentName;
+    let environment = selectedEnvironmentName ? await resolveEnvironment(selectedEnvironmentName, { stateRoot }) : null;
+    if (environment) {
+      environmentSession = await prepareEnvironmentSession(environment, { stateRoot, mode: environmentMode ?? (runtimeWritable ? 'writable' : undefined) });
+      environment = environmentSession.environment;
     }
-    releaseRuntimeLock = runtimeWritable ? await acquireWritableRuntime(runtime, sessionId) : null;
+    const runtime = environmentSession?.runtime ?? null;
     const selectedImage = environment?.image ?? image;
     harnessSession = await createHarnessSession({ image: selectedImage, stateRoot, offline: profile === 'offline', autoUpdate, version: harnessVersion });
-    const workspaceRuntime = Boolean(environment?.spec?.workspaceRuntime);
+    const workspaceRuntime = Boolean(environment?.spec?.workspaceRuntime || environmentSession?.direct);
     if (runtime && !workspaceRuntime) throw new RunnerValidationError('RUNTIME_ENVIRONMENT_REQUIRED', 'A managed runtime requires an environment with workspaceRuntime enabled. Use --environment drawing-review-v1, or omit --runtime to use an environment’s prepared dependencies.');
     if (workspaceRuntime || runtime) {
       try { await mkdir(join(hostWorkspace, 'runtime')); createdRuntimeMountpoint = true; }
       catch (error) { if (error.code !== 'EEXIST') throw error; }
     }
     const agentInstructionsPath = join(projectionRoot, 'AGENTS.md');
-    await writeRuntimeAgentGuide({ workspace: hostWorkspace, destination: agentInstructionsPath, environment, runtime, runtimeWritable, workspaceRuntime });
-    const plan = buildCodexInteractivePlan({ image: selectedImage, mounts, workingDirectory: '/workspace', codexHomePath: containerCodexHome, authProjectionPath: join(privateAuthHome, 'auth.json'), agentInstructionsPath, profile, user: userIdentity(), networkEnvironment: hostProxy.environment, trustedCa, workspaceRuntime, runtimePath: runtime?.path, runtimeWritable, codexArgs, tty, harnessSession });
-    const metadata = { version: 'v1', sessionId: sessionId ?? null, workspace: mounts[0], codexHome: workspaceCodexHome, skills: registeredSkills, config: registeredConfig ?? null, environment: environment ? { name: environment.name, image: environment.image, digest: environment.digest, workspaceRuntime } : null, runtime: runtime ? { name: runtime.name, digest: runtime.digest, entries: runtime.entries, cacheIncluded: runtime.cacheIncluded } : null, harnessProgram: { id: 'codex-cli', version: harnessSession.program.version, release: harnessSession.program.release, autoUpdate, updateError: harnessSession.program.updateError ?? null }, profile, image: selectedImage, codexArgs, startedAt: new Date().toISOString() };
+    await writeRuntimeAgentGuide({ workspace: hostWorkspace, destination: agentInstructionsPath, environment, runtime, runtimeWritable: environmentSession?.mode === 'writable', workspaceRuntime, environmentAccess: environmentSession?.mode ?? 'readonly' });
+    const plan = buildCodexInteractivePlan({ image: selectedImage, mounts, workingDirectory: '/workspace', codexHomePath: containerCodexHome, authProjectionPath: join(privateAuthHome, 'auth.json'), agentInstructionsPath, profile, user: userIdentity(), networkEnvironment: hostProxy.environment, trustedCa, workspaceRuntime, runtimePath: runtime?.path, runtimeWritable: environmentSession?.mode === 'writable', codexArgs, tty, harnessSession, environmentSession });
+    const metadata = { version: 'v1', sessionId: sessionId ?? null, workspace: mounts[0], codexHome: workspaceCodexHome, skills: registeredSkills, config: registeredConfig ?? null, environment: environment ? { name: environment.name, image: environment.image, digest: environment.digest, workspaceRuntime, mode: environmentSession.mode, revision: environment.revision ?? 1 } : null, runtime: runtime ? { name: runtime.name, digest: runtime.digest, entries: runtime.entries, cacheIncluded: runtime.cacheIncluded } : null, harnessProgram: { id: 'codex-cli', version: harnessSession.program.version, release: harnessSession.program.release, autoUpdate, updateError: harnessSession.program.updateError ?? null }, profile, image: selectedImage, codexArgs, startedAt: new Date().toISOString() };
     await writeFile(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, { mode: 0o600 });
     const child = spawnProcess('docker', plan.dockerArgs, { stdio: 'inherit' });
     const exit = await waitForExit(child);
+    if (environmentSession) {
+      const saved = await environmentSession.finish();
+      metadata.environment.savedRevision = saved.revision;
+      metadata.environment.changesSaved = saved.saved;
+    }
     metadata.finishedAt = new Date().toISOString(); metadata.exit = exit;
     await writeFile(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, { mode: 0o600 });
     return { ...metadata, state: exit.code === 0 ? 'completed' : 'failed', sessionPath: workspaceCodexHome };
   } finally {
     if (harnessSession) await harnessSession.close();
-    if (releaseRuntimeLock) await releaseRuntimeLock();
+    if (environmentSession) await environmentSession.close();
     // Docker needs an empty directory under the bind mount for its tmpfs.
     // Remove only a mountpoint we created, and only if it is still empty.
     if (createdRuntimeMountpoint) await rmdir(join(hostWorkspace, 'runtime')).catch(() => {});

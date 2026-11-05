@@ -13,13 +13,16 @@ Isolated Harness starts a real agent harness inside a container, with only the w
 ## What it isolates
 
 - **Mounted workspace.** The selected directory is bind-mounted directly, so the harness can edit the actual project. Other projects and the host home are not mounted.
-- **Prepared runtime.** Select a versioned environment such as `drawing-review-v1` to provide Python, document tooling and Chromium through `/workspace/runtime`; the directory is container-local and is not recreated or downloaded into each project workspace.
+- **Reusable environment.** Select a named environment such as `drawing-review-v1` for Python, document tools and Chromium through `/workspace/runtime`. Writable sessions save dependency changes for later sessions; use `--environment-mode readonly` to keep tools fixed.
 - **Offline runtime proof.** Run `isolated-harness environment verify <name>` before a session to prove its declared Python packages and browser runtime are available without network access or an installation step.
 - **Memory and state.** Each project and named session has its own agent state. One chat or project does not silently inherit another chat's history, logs, Skills, plugins or configuration.
 - **Capabilities.** Skills, MCP servers and plugins are selected deliberately. Their selected versions and sources can be recorded for an evaluation or an engineering run.
 - **Authorization.** An adapter may project the minimum authorization material required for a run, then removes that projection when the run ends. Usable credentials are not written into the mounted workspace.
 
 ## Daily use
+
+An environment is the one named toolset you manage. Imported runtimes and
+prepared dependency snapshots are managed as part of that environment.
 
 ```sh
 # Prepare the base and toolset once.
@@ -29,8 +32,9 @@ isolated-harness environment prebuild drawing-review
 # Reuse the prepared toolset in any project.
 isolated-harness codex --workspace /path/to/project --environment drawing-review-v1
 
-# Optional maintenance: refresh the fallback image and registered environments.
-isolated-harness image update
+# List or refresh your toolsets.
+isolated-harness environment list
+isolated-harness environment update drawing-review-v1
 ```
 
 Harness programs automatically check for stable updates on startup. Inside
@@ -40,8 +44,14 @@ Python or browsers. Use `--no-auto-update` to skip automatic checks or
 
 An **environment** supplies a fallback Codex plus a prepared **runtime** (Python,
 packages, and browsers). Runtime images and Docker build caches are shared locally;
-containers, project data and chat state have separate lifetimes. Most users
-only select `--environment`; `--runtime` is an advanced imported override.
+containers, project data and chat state have separate lifetimes. Use `--environment` for both built and imported toolsets.
+`environment update` refreshes a verified revision without interrupting running
+sessions.
+Environments default to writable. Dependencies installed in the prepared tool
+directory are verified and saved when the session closes; later sessions inherit
+the new revision. Set a persistent policy with
+`environment mode <name> readonly|writable`, or override one session with
+`--environment-mode`. One writer and concurrent readonly sessions are supported.
 See the [relationship and sharing guide](docs/ENVIRONMENTS.md).
 
 ## Authorization and model access
@@ -82,7 +92,7 @@ The [requirements document](docs/REQUIREMENTS.md) describes the runtime, authori
 - [Usage](docs/USAGE.md) — Skills, configuration, sessions and JSONL application integration.
 - [Requirements](docs/REQUIREMENTS.md) — environment, authorization and adapter requirements.
 - [Prepared environments](docs/ENVIRONMENTS.md) — reusable Python, document, browser/Chromium, and drawing-review images outside the workspace.
-- [Managed workspace runtimes](docs/ENVIRONMENTS.md#reuse-a-runtime-produced-by-a-workspace) — import an agent-built Linux runtime once and reuse it read-only across projects.
+- [Environment imports and updates](docs/ENVIRONMENTS.md#import-existing-tools) — manage existing Linux tool bundles through the same environment commands.
 - [Product requirements](docs/PRD.md) — product model, threat model and adapter contract.
 - [Implementation status](docs/IMPLEMENTATION.md) — implemented behavior and remaining work.
 - [Chat isolation demo](docs/CHAT_ISOLATION_DEMO.md) — evidence for continuity within one chat and isolation between chats.

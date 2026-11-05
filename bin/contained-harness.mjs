@@ -4,10 +4,9 @@ import { fileURLToPath } from 'node:url';
 import { startInteractiveCodex } from '../src/interactive.mjs';
 
 const usage = `Usage:
-  isolated-harness codex --workspace <directory> [--skills inherited|none|<skill-dir>]... [--config <config.toml>] [--session <id>] [--environment <name>] [--runtime <name>] [--runtime-write] [--offline] [--no-auto-update] [--harness-version <version>] [--image <image>] [-- <codex CLI args...>]
+  isolated-harness codex --workspace <directory> [--skills inherited|none|<skill-dir>]... [--config <config.toml>] [--session <id>] [--environment <name>] [--environment-mode writable|readonly] [--offline] [--no-auto-update] [--harness-version <version>] [--image <image>] [-- <codex CLI args...>]
   isolated-harness image <build|update> [tag] [--codex-version <version|latest>]
-  isolated-harness environment <build|prebuild|presets|list|verify|reset> ...
-  isolated-harness runtime <import|list> ...
+  isolated-harness environment <list|inspect|mode|build|prebuild|presets|import|update|verify|remove> ...
 
 Everything after -- is forwarded unchanged to the real Codex CLI in the container.`;
 const runnerCommands = new Set(['image', 'environment', 'runtime', 'harness', 'preflight', 'plan', 'run', 'chat']);
@@ -23,6 +22,7 @@ function parse(argv) {
     else if (value === '--config') options.configPath = argv[++index];
     else if (value === '--session') options.sessionId = argv[++index];
     else if (value === '--environment') options.environmentName = argv[++index];
+    else if (value === '--environment-mode' && argv[index + 1]) options.environmentMode = argv[++index];
     else if (value === '--runtime') options.runtimeName = argv[++index];
     else if (value === '--runtime-write') options.runtimeWritable = true;
     else if (value === '--image') options.image = argv[++index];
