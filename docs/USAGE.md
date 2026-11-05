@@ -10,8 +10,8 @@ assistant answer or command.
 
 `isolated-harness codex` opens the actual Codex terminal interface inside the
 container. It does not replace Codex with a limited chat UI: model selection,
-approval flow, slash commands, `mcp`, `plugin`, `review`, `resume`, and every
-other CLI commands remain Codex CLI functionality. Program updates use the
+approval flow, slash commands, `mcp`, `plugin`, `review`, `resume`, and other
+CLI commands remain Codex CLI functionality. Program updates use the
 shared upgrade layer independently of the image; use `--harness-version` to
 pin a release. See [automatic upgrades](QUICKSTART.md#automatic-harness-upgrades).
 
@@ -40,6 +40,14 @@ isolated-harness codex --workspace /path/to/project --skills inherited -- \
   --model gpt-5.6-luna --search
 ```
 
+Current execution images include `ps` (Debian's `procps` package), which newer
+Codex releases need to track their background app-server. When an older image
+lacks `ps`, the launcher adds `--no-daemon` for interactive Codex, `resume` and
+`fork` if the installed release supports it. This keeps the CLI usable without
+rebuilding Python or browser dependencies. Rebuilding that environment from
+its recipe enables the normal background server; a shared program upgrade
+alone does not install missing OS packages into an existing image.
+
 `--config` copies the chosen TOML file into the isolated `CODEX_HOME` as
 `config.toml`; it does not mount or read your host configuration by default.
 Codex's own `--config key=value` override therefore belongs after `--`.
@@ -58,13 +66,31 @@ isolated-harness codex --workspace /path/to/project -- resume --last
 
 Use `--session tower-a-review` when a single workspace needs a second isolated
 Codex home. It will live at
-`<workspace>/.contained-harness/sessions/tower-a-review/codex`. A project
-Codex home fixes its Skills and config at first launch; use a different session
-name to change those capabilities.
+`<workspace>/.contained-harness/sessions/tower-a-review/codex`. Later launches
+preserve that home's Skills and config when no new choice is supplied.
+Explicit `--skills` or `--config` replaces the corresponding registration
+while retaining chat history. `--skills none` clears the Skill selection.
 
-The workspace remains the only host directory mounted into the container. The
+The workspace remains the selected project directory mounted into the container.
+The runner also mounts narrow managed tool/program/control paths. The
 host login is mounted narrowly over `auth.json` only while Codex runs, so no
 second login is needed and host conversation history is never mounted.
+
+## Session and workspace scope
+
+`--session` selects the Codex home and its automatically loaded state. It does
+not restrict access to files elsewhere in the mounted project, including other
+session directories already stored in that project. Use separate workspaces
+when those project files must be separated as well.
+
+`--environment` independently selects shared tools. Writable sessions save
+changes under `/workspace/runtime` on close; later sessions using that name
+inherit them. Readonly sessions keep tools fixed while project edits remain
+writable. See [environment management](ENVIRONMENTS.md).
+
+The generic Harness launcher currently has one home per project and Harness;
+`--session` is a Codex interactive option. Structured batch chats use their
+runner-owned chat homes and explicit chat IDs.
 
 ## Shortest chat command
 
@@ -78,8 +104,8 @@ node bin/harness-runner.mjs chat send tower-review-42 /path/to/project "List the
 The chosen directory is mounted at `/workspace` with read/write access. The
 contained Codex process has full access inside that container by default, so it
 can edit and run tools in the mounted workspace without per-command approval.
-The container boundary still prevents access to other host directories.
-first command for `tower-review-42` creates one private Codex thread. A later
+The container boundary prevents access to unmounted host directories.
+The first command for `tower-review-42` creates one private Codex thread. A later
 command with the same chat ID resumes that thread:
 
 ```sh
@@ -88,6 +114,9 @@ node bin/harness-runner.mjs chat send tower-review-42 /path/to/project "Now summ
 
 Use a new ID for a new chat. Its thread and runner-owned Codex home are
 separate, so it does not receive the previous chat's conversation.
+Chat IDs are global within a runner state root, rather than automatically
+namespaced by workspace. Applications should include a project identifier in
+the ID and reuse it only for the intended conversation.
 
 On macOS, when the host has a configured HTTP(S) proxy, the runner reads the
 public certificates in the System and login Keychains and writes a temporary
@@ -121,7 +150,8 @@ frontend can switch on:
 
 The stream also retains `stdout` and `stderr` events for a diagnostic drawer,
 and ends with a `result` event containing the run ID, receipt path, state, and
-exit status. Receipts are redacted: credentials never appear in them.
+exit status. Receipts omit projected host-login credential values; tool output
+and native CLI events are forwarded for the caller to handle.
 
 A typical frontend flow is: append the user's message locally, call `chat
 send`, render `assistant_message` and command events as they arrive, show
@@ -135,3 +165,9 @@ read-only reference folders, explicit Skills or MCPs, offline mode, or a PEM
 bundle for a corporate proxy. See [examples.run-spec.json](../examples.run-spec.json)
 and [the chat isolation demo](CHAT_ISOLATION_DEMO.md). The simple `chat send`
 command intentionally only mounts one read/write workspace.
+
+The current batch RunSpec selects an execution image through `harness.image`;
+it does not implement named-environment writeback or `--environment-mode`.
+Use `isolated-harness codex` or `harness run` for those workflows. Batch plugin
+sources can be copied into the session, but marketplace installation and CLI
+activation are not implemented by the runner.

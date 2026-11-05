@@ -1,4 +1,4 @@
-import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -9,6 +9,7 @@ import { defaultStateRoot } from './run.mjs';
 import { readMacOsTrustBundle, resolveHostProxy } from './network.mjs';
 import { dockerOutput, inspectImage } from './images.mjs';
 import { lockEnvironment } from './environment-lock.mjs';
+import { automaticallyCollectStorage, createStoragePin, environmentSnapshot, storageOwner, storageOwnerLabel, withStorageLock, writeEnvironmentManifest } from './environment-storage.mjs';
 
 const environmentName = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const imageName = /^[a-z0-9][a-z0-9._/@:+-]{0,255}$/i;
@@ -17,10 +18,10 @@ const pipRequirement = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:==[A-Za-z0-9.*+!._-]+)?$/;
 const playwrightBrowser = new Set(['chromium', 'firefox', 'webkit']);
 const pythonVersions = new Set(['3.12']);
 const packageMirrors = new Set(['tuna']);
-// Bump this whenever the `/workspace/runtime` linkage changes. It prevents a
+// Bump this whenever the image's runtime requirements change. It prevents a
 // stale local image with the same dependency spec from silently retaining an
 // older runtime contract.
-const runtimeContractVersion = 'v3';
+const runtimeContractVersion = 'v4';
 const waitForExit = child => new Promise((resolveExit, reject) => { child.once('error', reject); child.once('exit', code => resolveExit(code)); });
 
 function reject(code, message) { throw new RunnerValidationError(code, message); }
@@ -107,6 +108,9 @@ export function renderEnvironmentDockerfile(spec, { includeTrustedCa = Boolean(s
   if (spec.pip.length) lines.push('ENV VIRTUAL_ENV=/opt/isolated-harness/python', 'ENV PATH=/opt/isolated-harness/python/bin:${PATH}', 'ENV UV_SYSTEM_CERTS=true');
   if (spec.playwright.length) lines.push('ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright');
   lines.push('FROM isolated-harness-dependencies AS isolated-harness-environment');
+  // Patch the final execution layer, including reused dependency snapshots.
+  // Adding a CLI system dependency must not reinstall Python or browsers.
+  lines.push('RUN if ! command -v ps >/dev/null; then apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends procps && rm -rf /var/lib/apt/lists/*; fi');
   if (separateCodex) lines.push('COPY --from=isolated-harness-codex /usr/local/lib/node_modules/@openai/codex /usr/local/lib/node_modules/@openai/codex', 'RUN ln -sf /usr/local/lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin/codex');
   if (spec.workspaceRuntime) lines.push('COPY runtime-entrypoint.sh /usr/local/bin/isolated-harness-runtime', 'RUN chmod 0755 /usr/local/bin/isolated-harness-runtime', 'ENTRYPOINT ["/usr/local/bin/isolated-harness-runtime"]');
   else lines.push('ENTRYPOINT []');
@@ -123,8 +127,11 @@ export async function buildEnvironment(specPath, options = {}) {
   const stateRoot = options.stateRoot ?? defaultStateRoot();
   const spec = await loadEnvironmentSpec(specPath);
   const release = options.lockHeld ? null : await lockEnvironment(spec.name, { stateRoot });
-  try { return await buildEnvironmentLocked(specPath, { ...options, stateRoot }); }
+  let result;
+  try { result = await buildEnvironmentLocked(specPath, { ...options, stateRoot }); }
   finally { if (release) await release(); }
+  if (release) await automaticallyCollectStorage({ stateRoot, images: true, docker: args => dockerOutput(args, { spawnProcess: options.spawnProcess }) });
+  return result;
 }
 
 async function buildEnvironmentLocked(specPath, { runtimeSource, refresh = false, pull = false, register = true, stateRoot = defaultStateRoot(), spawnProcess = spawn, resolveProxy = resolveHostProxy, readTrustBundle = readMacOsTrustBundle } = {}) {
@@ -189,7 +196,8 @@ async function buildEnvironmentLocked(specPath, { runtimeSource, refresh = false
       }
       if (!available || available.platform !== base.platform) continue;
       runtimeImage = `isolated-harness-runtime-source:${available.id.replace('sha256:', '')}`;
-      repairBrowsers = !candidate.runtimeImage || candidate.runtimeContractVersion !== runtimeContractVersion;
+      // v4 adds ps only; v3 already has the current browser linkage.
+      repairBrowsers = !candidate.runtimeImage || !['v3', 'v4'].includes(candidate.runtimeContractVersion);
       await dockerOutput(['tag', available.id, runtimeImage], { spawnProcess });
       break;
     }
@@ -207,8 +215,9 @@ async function buildEnvironmentLocked(specPath, { runtimeSource, refresh = false
     await copyFile(fileURLToPath(new URL('./runtime-entrypoint.sh', import.meta.url)), join(context, 'runtime-entrypoint.sh'));
     await writeFile(join(context, 'Dockerfile'), renderEnvironmentDockerfile(spec, { includeTrustedCa: Boolean(trustBundle), bundledRuntime: Boolean(runtimeSource), runtimeImage, repairBrowsers, baseImage, refresh }), { mode: 0o600 });
     const runtimeBuildTag = `isolated-harness-runtime-build:${randomUUID()}`;
+    const owner = await storageOwner(stateRoot);
     const build = async (tag, target) => {
-      const args = ['build', '--tag', tag];
+      const args = ['build', '--tag', tag, '--label', storageOwnerLabel + '=' + owner];
       if (refresh && target) args.push('--no-cache');
       if (target) args.push('--target', target);
       for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY']) if (proxy.environment[key]) args.push('--build-arg', `${key}=${proxy.environment[key]}`);
@@ -231,11 +240,7 @@ async function buildEnvironmentLocked(specPath, { runtimeSource, refresh = false
     manifest.verifiedAt = proof.verifiedAt;
     manifest.inventory = proof;
     if (!register) return manifest;
-    await mkdir(environmentDirectory(stateRoot), { recursive: true, mode: 0o700 });
-    const destination = environmentManifestPath(spec.name, stateRoot);
-    const staging = `${destination}.${process.pid}.${Date.now()}.tmp`;
-    await writeFile(staging, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
-    await rename(staging, destination);
+    await writeEnvironmentManifest(manifest, { stateRoot });
     return manifest;
   } finally { await rm(context, { recursive: true, force: true }); }
 }
@@ -275,7 +280,7 @@ const pythonImportName = requirement => ({ pymupdf: 'fitz', pillow: 'PIL' }[requ
  * drift from the image contract that the agent receives. */
 const shellQuote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 
-export function environmentVerificationScript(spec, { codexVersion } = {}) {
+export function environmentVerificationScript(spec, { codexVersion, runtimeContractVersion: contract } = {}) {
   const python = spec.workspaceRuntime ? '/workspace/runtime/venv/bin/python' : '/opt/isolated-harness/python/bin/python';
   const code = spec.pip.map(pythonImportName).map(name => `import ${name}`);
   if (spec.playwright.length) {
@@ -287,6 +292,7 @@ export function environmentVerificationScript(spec, { codexVersion } = {}) {
       `print(json.dumps({"packages": [{"name": name, "version": metadata.version(name)} for name in ${JSON.stringify(spec.pip.map(item => item.split('==')[0]))}], "python": platform.python_version()}))`);
   }
   const checks = ['mkdir -p /tmp/isolated-harness-home', 'export HOME=/tmp/isolated-harness-home'];
+  if (contract === 'v4') checks.push('ps -p $$ -o pid= >/dev/null');
   if (spec.workspaceRuntime && spec.pip.length) checks.push('test -L /workspace/runtime/venv', 'test -L /workspace/runtime/python', `test -x ${python}`);
   if (code.length) checks.push(`${python} -c ${shellQuote(code.join('\n'))}`);
   if (codexVersion) checks.push(`test "$(codex --version)" = ${shellQuote(`codex-cli ${codexVersion}`)}`);
@@ -323,7 +329,13 @@ export async function verifyEnvironmentImage(environment, { stateRoot = defaultS
 }
 
 export async function verifyEnvironment(name, { stateRoot = defaultStateRoot(), spawnProcess = spawn } = {}) {
-  return verifyEnvironmentImage(await resolveEnvironment(name, { stateRoot }), { stateRoot, spawnProcess });
+  let environment, usage;
+  await withStorageLock(async () => {
+    environment = await resolveEnvironment(name, { stateRoot });
+    usage = await createStoragePin({ environment: environmentSnapshot(environment), mode: 'readonly' }, { stateRoot, lockHeld: true });
+  }, { stateRoot });
+  try { return await verifyEnvironmentImage(environment, { stateRoot, spawnProcess }); }
+  finally { await usage.close(); }
 }
 
 export async function resetEnvironment(name, options = {}) {

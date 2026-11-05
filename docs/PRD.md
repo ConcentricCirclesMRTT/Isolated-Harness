@@ -1,8 +1,15 @@
 # Isolated Harness — Product Requirements Document
 
-Status: **Draft for implementation**  
+Status: **Product design and target requirements; not a feature-completion list**
+
 Owner: Industrial AI  
-Last updated: **2026-09-18**
+Last updated: **2026-11-05**
+
+Use [implementation status](IMPLEMENTATION.md) for available features and
+[environment management](ENVIRONMENTS.md) / [usage](USAGE.md) for current
+commands. The local API, full multi-Harness RunSpec contract and managed plugin
+activation below remain design requirements. Generic npm launchers are already
+available separately from that full adapter contract.
 
 ## 1. Product decision
 
@@ -50,11 +57,11 @@ Engineering applications need a middle ground:
 2. **Direct mounted workspaces.** Selected host directories are bind-mounted
    directly. A writable mount is writable in place by default; Isolated Harness must not
    silently copy it to a disposable workspace.
-3. **Fresh session, shared login.** Every run receives a fresh harness home and
-   session store, but inherits the current host login through the credential
-   bridge without asking the user to sign in again. No previous chat, rollout,
-   memory, log, plugin state or history is inherited unless the RunSpec
-   explicitly imports a named, runner-owned artifact.
+3. **Explicit continuity, shared login.** A new one-shot run or chat starts
+   with fresh state; selecting an existing chat/project/session home resumes
+   that home's state. The host Codex login is projected through a narrow bridge
+   without importing the host's history. Workspace files and deliberately
+   shared environment tools have their own lifetimes.
 4. **Granular capability selection.** Skills, MCP servers and plugins are
    resolved from explicit sources and a per-run allowlist. Global host
    configuration is never inherited merely because it exists.
@@ -95,12 +102,14 @@ Engineering applications need a middle ground:
 ### 6.1 Run
 
 A **run** is a new, isolated harness process inside one container. It has an
-immutable RunSpec, one session-local harness home, explicit mounts and a
-capability resolution result. A run is not a continuation of a previous run.
+immutable RunSpec, one selected harness home, explicit mounts and a capability
+resolution result. A new process can continue a selected chat; process lifetime
+and conversation identity are separate.
 
 The runner persists its own metadata under a configured runner state root, for
 example `~/.isolated-harness/runs/<run-id>/`. That state is not
-mounted into the container as the harness home.
+mounted wholesale into the container. Only the selected home and narrow
+runner-managed tool/program/control paths are exposed.
 
 ### 6.2 Direct mounts
 
@@ -131,8 +140,10 @@ modes.
 
 ### 6.3 Fresh session home and shared host login
 
-Each adapter receives a new home under a container-only path such as
-`/run/harness-home`. For Codex this is the run's `CODEX_HOME`.
+One-shot batch runs receive a fresh home under a path such as
+`/run/codex-home`. Persistent batch chats retain their selected runner-owned
+home. Interactive Codex uses a project or named-session `CODEX_HOME`;
+generic launchers currently use a project home per Harness.
 
 It must contain only:
 
@@ -140,7 +151,10 @@ It must contain only:
 - selected capability registrations;
 - an ephemeral minimum authentication projection from the approved host
   credential bridge;
-- data produced during the current run.
+- Harness-owned login state when its selected official login flow persists
+  that state in the project home;
+- data produced for the selected chat/session, including its retained history
+  when continuity was selected.
 
 The default Codex provider is `host-codex`: if Codex is already logged in on the
 host, it provisions the session-local `CODEX_HOME` with the minimum current
@@ -154,8 +168,8 @@ ephemeral session projection when the host's valid login changes, but it may not
 write back session state to the host login store. Receipts report only the
 provider identity and authentication outcome (`available`, `expired`,
 `unavailable` or `failed`); they never include credential values. A completed
-run's home is retained or deleted according to a runner retention policy, but
-is never made the next run's home.
+one-shot run's home is deleted afterward. A persistent chat/project/session
+home is reused only when the caller selects that identity.
 
 ### 6.4 Capability bundle
 
@@ -189,9 +203,10 @@ capabilities:
 ```
 
 `inherit: false` is the default for every category. “Inherit” means importing
-from a named, runner-managed catalog or profile, never scanning the host agent
-home. A profile can enable a curated set, but the resolved list must still be
-recorded item by item.
+from a named, runner-managed catalog or profile in the target RunSpec design.
+Catalog inheritance is not implemented by the current batch runner.
+Interactive `--skills inherited` is a separate, explicit host-Skill snapshot
+option; it does not import the host's chats or arbitrary configuration.
 
 ### 6.5 Harness adapter
 
@@ -212,6 +227,15 @@ HarnessAdapter
 
 The adapter is not allowed to add host mounts, unapproved network access or
 undeclared capabilities. The control plane owns those decisions.
+
+### 6.6 Named environments and reusable tools
+
+Named environments are a current launcher feature: one name owns the system
+image and prepared tool files. Writable sessions publish checked dependency
+changes for later sessions; readonly sessions retain their selected tools.
+Harness program upgrades and selected chat homes are independent. See the
+environment guide for retention budgets and Docker cleanup limitations.
+Named-environment writeback is not yet part of the batch RunSpec schema.
 
 ## 7. Functional requirements
 
@@ -259,7 +283,7 @@ The initial adapter must:
 
 - run the selected verified Codex program release (automatic updates by
   default, with explicit version pinning); the image supplies a fallback;
-- point `CODEX_HOME` to the new session-local home;
+- point `CODEX_HOME` to the selected fresh or persistent home;
 - use the default `host-codex` credential bridge so an already authenticated
   host Codex session is usable without a second login;
 - start in a declared writable mount or reject the run if no writable working
@@ -364,7 +388,10 @@ because its controlling UI disconnected.
 
 ### 8.1 CLI, provisional
 
-```bash
+This is a target interface sketch. For executable current commands, use
+[usage](USAGE.md) and [environment management](ENVIRONMENTS.md).
+
+```text
 harness-runner harness list
 harness-runner capability resolve --spec run.yaml
 harness-runner run --spec run.yaml
@@ -404,8 +431,9 @@ to the runner state database.
 - No Docker socket, privileged mode, host PID namespace, host network namespace
   or arbitrary `docker run` arguments in v1.
 - Secrets never appear in RunSpecs, receipts, event logs or the container image.
-- The runner never exports a previous run's memory/session by default. Explicit
-  import/export is a later, named artifact feature with its own receipt.
+- New chats do not load another chat's runner-owned home. Explicit continuity
+  selects existing state. Files in a declared workspace remain accessible,
+  including any session directories stored there.
 
 ## 10. Product experience
 
@@ -430,8 +458,8 @@ the runner reports a crash, unknown state or unreconciled container.
 1. A Codex run with `/project-a` mounted at `/workspace` can create and edit
    files in `/project-a`; it cannot list an unmounted sibling directory or the
    host user home.
-2. Two consecutive runs use distinct `CODEX_HOME` directories. A marker placed
-   in the first run's session state is absent from the second run.
+2. Two new one-shot runs or distinct chat IDs use distinct `CODEX_HOME`
+   directories. Reusing a persistent identity resumes its selected state.
 3. A host already logged in to Codex can start two isolated Codex runs without
    either run opening a second login flow. Each receipt reports `host-codex`
    and a redacted successful authentication outcome; no host `CODEX_HOME` is a
@@ -462,7 +490,8 @@ the runner reports a crash, unknown state or unreconciled container.
 ### Milestone 1 — Codex contained runner
 
 - Implement the local CLI, loopback API, Docker plan and Codex adapter.
-- Implement fresh `CODEX_HOME`, the `host-codex` credential bridge, direct
+- Implement fresh homes for one-shot runs, selected persistent chat homes,
+  the `host-codex` credential bridge, direct
   mount planner, provider-egress bridge networking and normalized lifecycle
   event stream.
 - Add integration tests proving mounted and unmounted path behavior.

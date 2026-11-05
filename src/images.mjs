@@ -47,5 +47,6 @@ export async function buildImage({ image = 'codex-cli:local', version = 'latest'
   });
   const actual = await dockerOutput(['run', '--rm', '--network', 'none', image, 'codex', '--version'], { spawnProcess });
   if (actual !== `codex-cli ${resolvedVersion}`) throw new Error(`Built Codex version mismatch: ${actual}`);
+  await dockerOutput(['run', '--rm', '--network', 'none', '--entrypoint', 'ps', image, '-p', '1', '-o', 'pid='], { spawnProcess });
   return { image, ...(await inspectImage(image, { spawnProcess })), codexVersion: resolvedVersion };
 }

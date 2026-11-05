@@ -1,26 +1,24 @@
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { randomUUID, createHash } from 'node:crypto';
 import { join, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { defaultStateRoot } from './run.mjs';
-import { buildEnvironment, environmentDirectory, environmentManifestPath, listEnvironmentRecords, loadEnvironmentSpec, parseEnvironmentSpec, resolveEnvironment, verifyEnvironmentImage } from './environments.mjs';
+import { buildEnvironment, environmentDirectory, environmentManifestPath, listEnvironmentRecords, loadEnvironmentSpec, parseEnvironmentSpec, resolveEnvironment, verifyEnvironment } from './environments.mjs';
 import { importRuntime, listRuntimes } from './runtimes.mjs';
 import { dockerOutput } from './images.mjs';
 import { resolveHostProxy, readMacOsTrustBundle } from './network.mjs';
 import { RunnerValidationError } from './errors.mjs';
 import { lockEnvironment } from './environment-lock.mjs';
+import { automaticallyCollectStorage, cloneEnvironmentTree, withStorageLock, writeEnvironmentManifest, workMarker } from './environment-storage.mjs';
 
 const entrypoint = fileURLToPath(new URL('./runtime-entrypoint.sh', import.meta.url));
 const requirement = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:==[A-Za-z0-9.*+!._-]+)?$/;
 const readJson = async path => JSON.parse(await readFile(path, 'utf8'));
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export async function publishEnvironment(manifest, stateRoot) {
-  await mkdir(environmentDirectory(stateRoot), { recursive: true, mode: 0o700 });
-  const path = environmentManifestPath(manifest.name, stateRoot);
-  const staging = `${path}.${randomUUID()}.tmp`;
-  await writeFile(staging, JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
-  await rename(staging, path);
+  environmentManifestPath(manifest.name, stateRoot);
+  return writeEnvironmentManifest(manifest, { stateRoot });
 }
 function recipe(manifest) {
   const { source: _source, trustedCaFile: _ca, ...spec } = manifest.spec;
@@ -136,8 +134,11 @@ console.log(JSON.stringify(packages));`;
 export async function importEnvironment(options = {}) {
   const stateRoot = options.stateRoot ?? defaultStateRoot();
   const release = await lockEnvironment(options.name, { stateRoot });
-  try { return await importEnvironmentLocked({ ...options, stateRoot }); }
+  let result;
+  try { result = await importEnvironmentLocked({ ...options, stateRoot }); }
   finally { await release(); }
+  await automaticallyCollectStorage({ stateRoot, docker: args => dockerOutput(args, { spawnProcess: options.spawnProcess }) });
+  return result;
 }
 
 async function importEnvironmentLocked({ name, source, baseEnvironment, replace = false, includeCache = false, stateRoot = defaultStateRoot(), spawnProcess } = {}) {
@@ -175,8 +176,11 @@ export async function updateEnvironment(name, options = {}) {
   if (options.updates?.has(name)) return options.updates.get(name);
   const stateRoot = options.stateRoot ?? defaultStateRoot();
   const release = await lockEnvironment(name, { stateRoot });
-  try { return await updateEnvironmentLocked(name, { ...options, stateRoot }); }
+  let result;
+  try { result = await updateEnvironmentLocked(name, { ...options, stateRoot }); }
   finally { await release(); }
+  await automaticallyCollectStorage({ stateRoot, images: true, docker: args => dockerOutput(args, { spawnProcess: options.spawnProcess }) });
+  return result;
 }
 
 async function updateEnvironmentLocked(name, { specPath, source, stateRoot = defaultStateRoot(), spawnProcess, updates = new Map(), visiting = new Set(), ...buildOptions } = {}) {
@@ -204,6 +208,7 @@ async function updateEnvironmentLocked(name, { specPath, source, stateRoot = def
     } else {
       let image = previous.image;
       let refreshedBase;
+      let executionImage;
       if (previous.runtime.layout === 'image') {
         const baseSpec = specPath ? { ...spec } : { ...(previous.baseSpec ?? previous.spec) };
         delete baseSpec.source;
@@ -211,9 +216,11 @@ async function updateEnvironmentLocked(name, { specPath, source, stateRoot = def
         const basePath = join(context, 'base.json');
         await writeFile(basePath, JSON.stringify(baseSpec));
         refreshedBase = await buildEnvironment(basePath, { stateRoot, spawnProcess, refresh: true, register: false, lockHeld: true, ...buildOptions });
+        executionImage = refreshedBase;
         image = refreshedBase.image;
       } else if (previous.parentEnvironment) {
         const base = await updateEnvironment(previous.parentEnvironment, { stateRoot, spawnProcess, updates, visiting, ...buildOptions });
+        executionImage = base;
         image = base.image;
       }
       const runtime = await environmentRuntime(previous, { stateRoot });
@@ -225,11 +232,9 @@ async function updateEnvironmentLocked(name, { specPath, source, stateRoot = def
       const destination = join(stateRoot, 'environment-data', name, randomUUID());
       await mkdir(destination, { recursive: true, mode: 0o700 });
       try {
-        const copied = [];
-        for (const entry of (await readdir(runtime.path)).filter(name => !['cache', '.cache', 'runtime.json', '.environment-ready'].includes(name))) {
-          try { await cp(join(runtime.path, entry), join(destination, entry), { recursive: true, dereference: false, verbatimSymlinks: true }); copied.push(entry); }
-          catch (error) { if (error.code !== 'ENOENT') throw error; }
-        }
+        await cloneEnvironmentTree(runtime.path, destination);
+        for (const entry of ['cache', '.cache', 'runtime.json', '.environment-ready', workMarker]) await rm(join(destination, entry), { recursive: true, force: true });
+        const copied = await readdir(destination);
         const proxy = await (buildOptions.resolveProxy ?? resolveHostProxy)();
         const trust = await (buildOptions.readTrustBundle ?? readMacOsTrustBundle)();
         const trustPath = trust ? join(context, 'trust.pem') : undefined;
@@ -250,11 +255,16 @@ async function updateEnvironmentLocked(name, { specPath, source, stateRoot = def
         ].join('\n');
         await dockerOutput(invoke(environmentRuntimeArgs(destination, { writable: true, network: true, networkEnvironment: proxy.environment, cachePath, trustPath, layout: previous.runtime.layout }),
           image, ['sh', '-c', script]), { spawnProcess });
-        manifest = { ...previous, image, spec, revision: (previous.revision ?? 1) + 1,
+        manifest = { ...previous, image, spec, ...(executionImage ? { imageId: executionImage.imageId } : {}), revision: (previous.revision ?? 1) + 1,
           runtime: { ...previous.runtime, entries: copied, dataPath: relative(stateRoot, destination) }, builtAt: new Date().toISOString() };
         const proof = await verifyImportedEnvironment(manifest, { stateRoot, spawnProcess });
         manifest.inventory = proof; manifest.status = 'ready';
-        if (refreshedBase) { manifest.baseSpec = refreshedBase.spec; manifest.baseImageId = refreshedBase.baseImageId; }
+        if (refreshedBase) {
+          manifest.baseSpec = refreshedBase.spec;
+          for (const key of ['baseImageId', 'runtimeImage', 'runtimeImageId', 'runtimeDigest', 'dependencies', 'inputDigest', 'codexVersion', 'trust', 'trustDigest']) {
+            manifest[key] = refreshedBase[key];
+          }
+        }
         manifest.digest = digest({ image, revision: manifest.revision, inventory: proof.packages });
         manifest.runtime.digest = manifest.digest;
         await publishEnvironment(manifest, stateRoot);
@@ -268,8 +278,11 @@ async function updateEnvironmentLocked(name, { specPath, source, stateRoot = def
 export async function removeEnvironment(name, options = {}) {
   const stateRoot = options.stateRoot ?? defaultStateRoot();
   const release = await lockEnvironment(name, { stateRoot });
-  try { return await removeEnvironmentLocked(name, { ...options, stateRoot }); }
+  let result;
+  try { result = await removeEnvironmentLocked(name, { ...options, stateRoot }); }
   finally { await release(); }
+  const storage = await automaticallyCollectStorage({ stateRoot, images: true, docker: args => dockerOutput(args, { spawnProcess: options.spawnProcess }) });
+  return { ...result, storage };
 }
 
 async function removeEnvironmentLocked(name, { stateRoot = defaultStateRoot(), spawnProcess } = {}) {
@@ -277,17 +290,14 @@ async function removeEnvironmentLocked(name, { stateRoot = defaultStateRoot(), s
   const records = await listEnvironmentRecords({ stateRoot });
   const dependents = records.filter(item => item.parentEnvironment === name);
   if (dependents.length) throw new RunnerValidationError('ENVIRONMENT_IN_USE', `This environment is the base of ${dependents.map(item => item.name).join(', ')}. Remove those registrations first.`);
-  if (!environment.runtime && !records.some(item => item.name !== name && item.image === environment.image)) {
-    await dockerOutput(['image', 'rm', environment.image], { spawnProcess });
-  }
-  await rm(environmentManifestPath(name, stateRoot));
-  return { name, removed: true, retainedSharedData: true };
+  await withStorageLock(() => rm(environmentManifestPath(name, stateRoot)), { stateRoot });
+  return { name, removed: true };
 }
 
 export async function verifyAndRecordEnvironment(name, options = {}) {
   const stateRoot = options.stateRoot ?? defaultStateRoot();
   const before = await resolveEnvironment(name, { stateRoot });
-  const proof = await verifyEnvironmentImage(before, options);
+  const proof = await verifyEnvironment(name, options);
   let release;
   try { release = await lockEnvironment(name, { stateRoot }); }
   catch (error) { if (error.code === 'ENVIRONMENT_BUSY') return proof; throw error; }

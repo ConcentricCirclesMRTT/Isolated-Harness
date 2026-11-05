@@ -6,7 +6,7 @@ import { startInteractiveCodex } from '../src/interactive.mjs';
 const usage = `Usage:
   isolated-harness codex --workspace <directory> [--skills inherited|none|<skill-dir>]... [--config <config.toml>] [--session <id>] [--environment <name>] [--environment-mode writable|readonly] [--offline] [--no-auto-update] [--harness-version <version>] [--image <image>] [-- <codex CLI args...>]
   isolated-harness image <build|update> [tag] [--codex-version <version|latest>]
-  isolated-harness environment <list|inspect|mode|build|prebuild|presets|import|update|verify|remove> ...
+  isolated-harness environment <list|inspect|mode|build|prebuild|presets|import|update|verify|remove|prune> ...
 
 Everything after -- is forwarded unchanged to the real Codex CLI in the container.`;
 const runnerCommands = new Set(['image', 'environment', 'runtime', 'harness', 'preflight', 'plan', 'run', 'chat']);

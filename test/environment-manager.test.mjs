@@ -140,3 +140,19 @@ test('removal protects bases referenced by an imported environment and failed im
   assert.deepEqual(await listEnvironments(f.options),[]);
  }finally{await f.close();}
 });
+
+test('refreshing a writable image snapshot replaces old image identities so storage collection can retire them',async()=>{
+ const f=await fixture();
+ try{
+  const old=await importEnvironment({name:'tools',source:f.source,...f.options});
+  old.runtime.layout='image';old.imageId='sha256:old-execution';old.runtimeImageId='sha256:old-dependencies';
+  old.runtimeImage='old-dependencies:ready';
+  old.baseSpec=parseEnvironmentSpec({version:'v1',name:'tools',baseImage:'codex-cli:local',pip:['jsonschema']});
+  await writeFile(environmentManifestPath('tools',f.stateRoot),JSON.stringify(old));
+  const updated=await updateEnvironment('tools',f.options);
+  assert.equal(updated.imageId,'sha256:fixture');
+  assert.equal(updated.runtimeImageId,'sha256:fixture');
+  assert.notEqual(updated.runtimeImage,old.runtimeImage);
+  assert.equal(updated.previous.imageId,'sha256:old-execution');
+ }finally{await f.close();}
+});

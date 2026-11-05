@@ -1,12 +1,12 @@
 flowchart TD
-    E["One named environment<br/>list · inspect · mode · update · remove"] --> R["Selected verified revision"]
-    R --> W["Writable session · default<br/>private copy of prepared tools"]
-    R --> O["Readonly sessions<br/>keep the revision they opened"]
-    C["Shared local seeds + download caches<br/>no repeated runtime download"] -.-> W
-    W --> S["Session closes with changed tools<br/>offline verification"]
-    U["Explicit environment update"] --> S
-    S --> N["Publish next environment revision"]
-    N --> L["Later sessions inherit the saved tools<br/>project and chat state stay separate"]
+    E["One named environment"] --> R["Selected tool revision"]
+    R --> W["Writable session · default<br/>private tool clone/copy"]
+    R --> O["Readonly sessions<br/>keep opened revision"]
+    C["Reusable local files<br/>exports + downloads"] -.-> W
+    W --> S["Changed tools saved<br/>on session close"]
+    U["environment update<br/>explicit dependency refresh"] --> N
+    S --> N["Offline checks<br/>publish next revision"]
+    N --> L["Later sessions reuse tools<br/>chat home selected separately"]
     classDef environment fill:#edf2ff,stroke:#6676ae,color:#273353
     classDef shared fill:#e5f4ed,stroke:#387459,color:#173e2c
     class E,R,W,O,N,L environment

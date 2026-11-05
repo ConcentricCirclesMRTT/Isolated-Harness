@@ -1,5 +1,5 @@
 // Copied into a private session control mount; requires only Node built-ins.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -34,16 +34,34 @@ async function update(version = 'latest') {
   throw new Error('Timed out waiting for the harness updater.');
 }
 
-function isNativeUpdate() {
-  if (session.id !== 'codex-cli') return args[0] === 'update' && !args.includes('--help') && !args.includes('-h');
-  const takesValue = new Set(['--cd', '-C', '--config', '-c', '--model', '-m', '--profile', '-p', '--sandbox', '-s', '--ask-for-approval', '-a', '--image', '-i', '--add-dir', '--enable', '--disable', '--remote', '--remote-auth-token-env']);
+function codexSubcommand() {
+  const takesValue = new Set(['--cd', '-C', '--config', '-c', '--model', '-m', '--profile', '-p', '--sandbox', '-s', '--ask-for-approval', '-a', '--image', '-i', '--add-dir', '--enable', '--disable', '--remote', '--remote-auth-token-env', '--local-provider']);
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--') return false;
+    if (args[i] === '--') return null;
     if (takesValue.has(args[i])) { i++; continue; }
     if (args[i].startsWith('-')) continue;
-    return args[i] === 'update' && !args.includes('--help') && !args.includes('-h');
+    return args[i];
   }
-  return false;
+  return null;
+}
+
+function isNativeUpdate() {
+  return (session.id === 'codex-cli' ? codexSubcommand() : args[0]) === 'update' && !args.includes('--help') && !args.includes('-h');
+}
+
+function compatibleCodexArgs(executable) {
+  if (session.id !== 'codex-cli' || command !== session.command || args.some(arg => ['--no-daemon', '--help', '-h', '--version', '-V', '--remote'].includes(arg) || arg.startsWith('--remote='))) return args;
+  const subcommand = codexSubcommand();
+  // A positional prompt also reaches the TUI. Leave known noninteractive
+  // commands alone by checking how this installed CLI documents them.
+  const ps = spawnSync('ps', ['-p', String(process.pid), '-o', 'pid='], { encoding: 'utf8', timeout: 5000 });
+  if (ps.error?.code !== 'ENOENT') return args;
+  const help = spawnSync(executable, ['--help'], { encoding: 'utf8', timeout: 5000 });
+  if (help.status !== 0 || !help.stdout.includes('--no-daemon')) return args;
+  const commands = help.stdout.split('\n').filter(line => /^  [a-z][a-z-]*\s{2,}/.test(line)).map(line => line.trim().split(/\s+/)[0]);
+  if (subcommand && commands.includes(subcommand) && !['resume', 'fork'].includes(subcommand)) return args;
+  process.stderr.write('isolated-harness: ps is unavailable in this image; using Codex --no-daemon. Rebuild the environment to enable its background server.\n');
+  return ['--no-daemon', ...args];
 }
 
 try {
@@ -56,7 +74,7 @@ try {
     const selected = session.release ? { release: session.release } : JSON.parse(await readFile(join(session.programRoot, 'current.json'), 'utf8'));
     if (!/^[a-z0-9._-]+$/.test(selected.release)) throw new Error('Invalid harness program release.');
     const executable = command === 'npm' ? '/usr/local/bin/npm' : join(session.programRoot, 'releases', selected.release, 'bin', session.command);
-    const child = spawn(executable, args, { stdio: 'inherit', env: process.env });
+    const child = spawn(executable, compatibleCodexArgs(executable), { stdio: 'inherit', env: process.env });
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
     child.once('error', error => { process.stderr.write(`${error.message}\n`); process.exitCode = 1; });
     child.once('exit', (code, signal) => { process.exitCode = code ?? (signal ? 128 : 1); });

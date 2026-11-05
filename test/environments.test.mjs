@@ -22,6 +22,7 @@ test('renders a reproducible custom environment image with apt and Python depend
   assert.match(dockerfile, /playwright install --with-deps chromium/m);
   assert.match(dockerfile, /PLAYWRIGHT_BROWSERS_PATH=\/opt\/ms-playwright/m);
   assert.match(dockerfile, /ENTRYPOINT \["\/usr\/local\/bin\/isolated-harness-runtime"\]/m);
+  assert.match(dockerfile, /apt-get install --yes --no-install-recommends procps/);
   const entrypoint = await readFile(new URL('../src/runtime-entrypoint.sh', import.meta.url), 'utf8');
   assert.match(entrypoint, /managed=\$\{ISOLATED_HARNESS_MANAGED_RUNTIME:-\}/);
   assert.match(entrypoint, /export PATH="\$VIRTUAL_ENV\/bin:\$PATH"/);
@@ -40,6 +41,7 @@ test('verification script proves the image runtime imports and browser path with
   for (const module of ['fitz', 'numpy', 'PIL', 'playwright']) assert.ok(script.includes(`import ${module}`));
   assert.match(script, /p.chromium.launch\(headless=True\)/);
   assert.match(script, /browser.close\(\)/);
+  assert.match(environmentVerificationScript(spec, { runtimeContractVersion: 'v4' }), /ps -p \$\$ -o pid=/);
 
 });
 
@@ -80,7 +82,8 @@ test('dependency reuse ignores names and Codex updates while environment identit
   const reused = renderEnvironmentDockerfile(spec, { runtimeImage: 'local-runtime:ready' });
   assert.match(reused, /FROM local-runtime:ready/);
   assert.match(reused, /COPY --from=isolated-harness-codex/);
-  assert.doesNotMatch(reused, /pip install|apt-get|playwright install/);
+  assert.doesNotMatch(reused, /pip install|playwright install/);
+  assert.match(reused, /if ! command -v ps[^\n]+apt-get install --yes --no-install-recommends procps/);
 });
 
 test('build reuses legacy dependencies, verifies offline, and leaves the previous record on failure', async () => {
@@ -103,7 +106,8 @@ test('build reuses legacy dependencies, verifies offline, and leaves the previou
         builds++;
         const dockerfile = await readFile(join(options.cwd, 'Dockerfile'), 'utf8');
         assert.match(dockerfile, /FROM isolated-harness-runtime(?:-source)?:/);
-        assert.doesNotMatch(dockerfile, /pip install|apt-get/);
+        assert.doesNotMatch(dockerfile, /pip install/);
+        assert.match(dockerfile, /apt-get install --yes --no-install-recommends procps/);
       }
       if (args[0] === 'run') { assert.ok(args.includes('none')); code = failed ? 1 : 0; }
       child.stdout.emit('data', output);
@@ -122,5 +126,37 @@ test('build reuses legacy dependencies, verifies offline, and leaves the previou
     assert.equal(built.codexVersion, '0.165.0');
     assert.equal((await buildEnvironment(specPath, options)).reused, true);
     assert.equal(builds, 4);
+  } finally { await rm(stateRoot, { recursive: true, force: true }); }
+});
+
+test('adding ps to a v3 image reuses its Python and browser snapshot without downloads', async () => {
+  const stateRoot = await mkdtemp(join(tmpdir(), 'isolated-harness-ps-upgrade-'));
+  const spec = parseEnvironmentSpec({ version: 'v1', name: 'drawing', baseImage: 'codex-cli:local', pip: ['playwright'], playwright: ['chromium'] });
+  await mkdir(join(stateRoot, 'environments'));
+  await writeFile(environmentManifestPath(spec.name, stateRoot), JSON.stringify({ version: 'v1', name: spec.name, image: 'fixture:old', runtimeImage: 'fixture:runtime', runtimeContractVersion: 'v3', digest: 'old', spec, trust: 'none' }));
+  const specPath = join(stateRoot, 'spec.json');
+  await writeFile(specPath, JSON.stringify(spec));
+  let builds = 0;
+  const spawnProcess = (_command, args, options) => {
+    const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+    process.nextTick(async () => {
+      if (args[0] === 'image' && args[1] === 'inspect') child.stdout.emit('data', JSON.stringify({ Id: 'sha256:fixture', Os: 'linux', Architecture: 'arm64', Config: { Labels: {} } }));
+      if (args[0] === 'build') {
+        builds++;
+        const dockerfile = await readFile(join(options.cwd, 'Dockerfile'), 'utf8');
+        assert.doesNotMatch(dockerfile, /pip install|playwright install/);
+        assert.match(dockerfile, /FROM isolated-harness-runtime-source:/);
+        assert.match(dockerfile, /apt-get install --yes --no-install-recommends procps/);
+      }
+      if (args[0] === 'run') assert.match(args.at(-1), /ps -p \$\$ -o pid=/);
+      child.emit('exit', 0); child.emit('close', 0);
+    });
+    return child;
+  };
+  try {
+    const result = await buildEnvironment(specPath, { stateRoot, spawnProcess, resolveProxy: async () => ({ status: 'none', environment: {} }) });
+    assert.equal(result.runtimeContractVersion, 'v4');
+    assert.equal(result.runtimeReused, true);
+    assert.equal(builds, 2);
   } finally { await rm(stateRoot, { recursive: true, force: true }); }
 });

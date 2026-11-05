@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdir,mkdtemp,readFile,readlink,rm,symlink,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,readFile,readdir,readlink,rm,stat,symlink,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {prepareEnvironmentSession,environmentFingerprint} from '../src/environment-session.mjs';
@@ -82,36 +82,78 @@ test('content comparison detects same-size edits and image tool mounts reject sy
   const one=await environmentFingerprint(f.data);await writeFile(join(f.data,'venv/tool.txt'),'NEW');
   assert.notEqual(await environmentFingerprint(f.data),one);
   const altered={...f.environment,runtime:{...f.environment.runtime,layout:'image'}};
+  await writeFile(environmentManifestPath('tools',f.root),JSON.stringify(altered));
   const outside=join(f.root,'outside');await mkdir(outside);
   await rm(join(f.data,'venv'),{recursive:true});await symlink(outside,join(f.data,'venv'));
   await assert.rejects(prepareEnvironmentSession(altered,{...f.options,mode:'readonly'}),{code:'ENVIRONMENT_DATA_INVALID'});
  }finally{await session?.close();await f.close();}
 });
 
-test('writable image sessions preserve virtualenv symlinks and reuse the local seed without downloading',async()=>{
+test('writable image sessions export private image files through Docker and reuse the seed without downloading',async()=>{
  const f=await fixture();let first,next;
  try {
   const environment={...f.environment,imageId:'sha256:seed-fixture'};
   delete environment.runtime;
   await writeFile(environmentManifestPath('tools',f.root),JSON.stringify(environment));
-  let exports=0;
+  let exports=0,cleanups=0;
   const docker=async args=>{
-   exports++;
-   assert.ok(args.includes('none'));
-   const out=args.find(a=>a.startsWith('type=bind,src=') && a.endsWith('dst=/out')).split(',')[1].slice(4);
-   await mkdir(join(out,'venv/bin'),{recursive:true});await mkdir(join(out,'browsers'));
-   await symlink('/usr/bin/python3',join(out,'venv/bin/python3'));
-   await symlink('python3',join(out,'venv/bin/python'));
-   await symlink('venv',join(out,'python'));
-   return 'true';
+   if(args[0]==='run'){
+    exports++;assert.ok(args.includes('none'));assert.ok(args.includes('--cap-drop=ALL'));
+    assert.ok(args.includes(`--user=${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`));
+    assert.equal(args.includes('--mount'),false);
+    return 'venv\nbrowsers\npython';
+   }
+   if(args[0]==='cp'){
+    const out=args.at(-1);
+    // The local copy belongs to the caller, even for image files originally
+    // owned by root with mode 0600. Do not use Docker's ownership-preserving -a.
+    assert.equal(args.includes('-a'),false);assert.equal(args.includes('--archive'),false);
+    if(args[1].endsWith('/python/.')){
+     await mkdir(join(out,'bin'));await symlink('/usr/bin/python3',join(out,'bin/python3'));
+     await symlink('python3',join(out,'bin/python'));
+    }else{
+     await mkdir(join(out,'chromium'));await writeFile(join(out,'chromium/deb.deps'),'browser dependencies',{mode:0o600});
+    }
+    return '';
+   }
+   assert.equal(args[0],'rm');cleanups++;return '';
   };
   first=await prepareEnvironmentSession(environment,{...f.options,docker});
   assert.equal(await readlink(join(first.runtime.path,'venv/bin/python')),'python3');
   assert.equal(await readlink(join(first.runtime.path,'python')),'venv');
+  const privateFile=join(first.runtime.path,'browsers/chromium/deb.deps');
+  assert.equal(await readFile(privateFile,'utf8'),'browser dependencies');
+  if(process.getuid)assert.equal((await stat(privateFile)).uid,process.getuid());
   assert.ok(first.mounts.some(a=>a.endsWith('dst=/opt/isolated-harness/python')));
   assert.equal((await first.finish()).saved,false);
   next=await prepareEnvironmentSession(environment,{...f.options,docker});
-  assert.equal(exports,1);
+  assert.equal(exports,1);assert.equal(cleanups,1);
   assert.equal((await next.finish()).saved,false);
  }finally{await first?.close();await next?.close();await f.close();}
+});
+
+test('failed image exports remove their container and partial seed and can be retried',async()=>{
+ const f=await fixture();let session;
+ try{
+  const environment={...f.environment,imageId:'sha256:failed-seed-fixture'};delete environment.runtime;
+  await writeFile(environmentManifestPath('tools',f.root),JSON.stringify(environment));
+  let fail=true,cleanups=0;
+  const docker=async args=>{
+   if(args[0]==='run')return 'browsers';
+   if(args[0]==='cp'){
+    await writeFile(join(args.at(-1),'partial.txt'),'incomplete');
+    if(fail)throw new Error('Export interrupted');
+    return '';
+   }
+   assert.equal(args[0],'rm');cleanups++;return '';
+  };
+  await assert.rejects(prepareEnvironmentSession(environment,{...f.options,docker}),/Export interrupted/);
+  assert.deepEqual(await readdir(join(f.root,'environment-seeds')),[]);
+  assert.equal(cleanups,1);
+  fail=false;
+  session=await prepareEnvironmentSession(environment,{...f.options,docker});
+  assert.equal(session.runtime.hasPython,false);
+  assert.equal(cleanups,2);
+  assert.equal((await session.finish()).saved,false);
+ }finally{await session?.close();await f.close();}
 });

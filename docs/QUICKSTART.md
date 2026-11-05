@@ -17,20 +17,25 @@ run its CLI with Node.js directly:
 git clone https://github.com/ConcentricCirclesMRTT/Isolated-Harness.git
 cd Isolated-Harness
 node bin/contained-harness.mjs image build
-node bin/contained-harness.mjs codex --workspace /path/to/project --skills inherited
+node bin/contained-harness.mjs environment prebuild drawing-review
+node bin/contained-harness.mjs codex --workspace /path/to/project --environment drawing-review-v1
 ```
 
-This is the recommended option for trying the project before the npm release,
-or when you prefer not to install a global command.
+These commands work without a published npm package or a global installation.
+Examples below use `isolated-harness`; from a checkout, substitute
+`node /absolute/path/Isolated-Harness/bin/contained-harness.mjs`.
 
-## Install globally from npm
+## Optional: install the command from your checkout
 
 ```sh
-npm install --global isolated-harness
+npm install --global .
 isolated-harness image build
 ```
 
-The package contains the Dockerfile, so the image build works from any current directory. Docker caches the image; build it again only when the package or its Codex CLI version changes.
+Run the install command in the repository. The installed package contains the
+Dockerfile, so subsequent image builds work from any directory. For development,
+`npm link` creates a command that follows edits in the checkout; a copied global
+installation needs reinstalling after source changes.
 
 ## Automatic harness upgrades
 
@@ -54,20 +59,29 @@ and switches the shared selection atomically. New invocations use the new
 version; an already-running process can finish using its previous release.
 Program releases are shared read-only, while each chat retains its own state.
 
-To skip startup checks or run a fixed version:
+To skip automatic checks or run a fixed version:
 
 ```sh
 isolated-harness codex --workspace /path/to/project --no-auto-update
 isolated-harness codex --workspace /path/to/project --harness-version 0.165.0
 ```
 
-Offline sessions use a cached program or initialize Codex from the existing
-image without downloading. Pinned sessions do not change the shared selection.
+`--no-auto-update` skips this session's automatic checks; it does not freeze
+the shared selection against updates made by another session. Use
+`--harness-version` for a fixed release; `0.165.0` above is an example pin.
+Offline sessions use cached programs or initialize Codex from the existing
+image and reject download/update requests. Unpinned invocations can still see
+a shared release selected by another online session. Pinned sessions do not
+change the shared selection.
 Updating the packaged base image is a separate maintenance operation:
 
 ```sh
 isolated-harness image update
 ```
+
+This refreshes the fallback image and eligible prepared-image registrations.
+To refresh a named environment's dependencies, including a toolset changed
+in a writable session, use `environment update <name>`.
 
 ## Other harnesses
 
@@ -117,6 +131,7 @@ isolated-harness environment inspect drawing-review-v1
 isolated-harness environment update drawing-review-v1
 isolated-harness environment update --all
 isolated-harness environment verify drawing-review-v1
+isolated-harness environment prune --dry-run
 ```
 
 Import a compatible Linux runtime from an earlier project once:
@@ -131,9 +146,13 @@ Existing managed imports appear automatically in `environment list`. Updates
 are verified before selection; running sessions retain their previous revision.
 Environments are writable by default: dependencies installed under the prepared
 runtime are saved when the session closes and reused by later sessions.
-Use `--environment-mode readonly` for a fixed session, or
+Use `--environment-mode readonly` to keep the tool revision fixed, or
 `environment mode my-tools readonly` to change the environment's default.
 One writable session per environment is allowed alongside readonly sessions.
+Old revisions are collected automatically after sessions close, retaining the
+current and previous revisions plus active readers. macOS/APFS uses native
+copy-on-write clones. Cache collection uses budgets with deferral for active
+data and Docker-retained references, rather than a hard quota on disk usage.
 Use `environment list --json` for scripts. See [environment management](ENVIRONMENTS.md)
 for updates from a new specification/source, removal and cache reuse.
 
@@ -142,22 +161,27 @@ for updates from a new specification/source, removal and cache reuse.
 ```sh
 isolated-harness codex \
   --workspace /path/to/project \
-  --skills inherited
+  --environment drawing-review-v1
 ```
 
-This opens the native Codex terminal UI. The project is mounted as `/workspace` in the container, so edits are written directly to the project. The first launch creates:
+This opens the native Codex terminal UI. The project is mounted as `/workspace`
+so edits reach the project directly. State may look like:
 
 ```text
 <project>/
 └── .contained-harness/
     └── codex/
-        ├── thread_history_1.sqlite
-        ├── logs_2.sqlite
-        ├── shell_snapshots/
-        └── contained-harness.json
+        ├── contained-harness.json
+        ├── auth.json              # empty host-login mount placeholder
+        └── ...                    # Codex-managed state after real sessions
 ```
 
-Codex creates additional session, log, Skill, plugin and configuration files as it needs them. `auth.json` is only an empty placeholder in the project; a usable host authorization is never written there.
+The listing illustrates project-owned state; exact Codex database filenames
+depend on the CLI version. Codex creates session, log, Skill, plugin and
+configuration files as needed. `auth.json` is an empty placeholder in the
+project; the usable host-login projection is removed after the container exits.
+Named sessions choose a separate Codex home but keep access to the same mounted
+project files. See [session scope](USAGE.md#session-and-workspace-scope).
 
 ## Resume a session
 
@@ -167,6 +191,7 @@ stored for that workspace:
 ```sh
 isolated-harness codex \
   --workspace /path/to/project \
+  --environment drawing-review-v1 \
   -- resume
 ```
 
@@ -175,10 +200,13 @@ To resume the most recent Codex thread without opening the picker:
 ```sh
 isolated-harness codex \
   --workspace /path/to/project \
+  --environment drawing-review-v1 \
   -- resume --last
 ```
 
 You can also open the normal Codex UI and use its native resume workflow.
+Select the environment again on each launch; resuming a chat does not select
+the named toolset automatically.
 
 ## Common variants
 

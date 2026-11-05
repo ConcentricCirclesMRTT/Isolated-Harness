@@ -1,13 +1,16 @@
 # Chat-scoped isolation
 
-A `chat.id` defines the only continuity boundary.
+For structured batch runs, `chat.id` selects the runner-owned conversation
+home. Interactive Codex uses the selected project/`--session` home instead.
 
 - Repeated `run` calls with the **same** `chat.id` resume that chat's private
   Codex thread and retain its conversation context.
 - A different `chat.id` receives a different runner-owned `CODEX_HOME` and a
-  different Codex thread. It cannot resume, read, or inherit another chat's
-  conversation state.
-- Host `CODEX_HOME`, unrelated chats, and unselected Skills remain unavailable.
+  different Codex thread. Another runner-owned chat home is not mounted or
+  loaded automatically.
+- The host's full `CODEX_HOME` and unrelated runner-owned chat homes are not
+  mounted. Files already present in declared workspace/reference mounts remain
+  visible, including any chat-state files placed there.
 
 Example:
 
@@ -20,6 +23,13 @@ Example:
 
 Omit `chat` for a one-shot ephemeral task. A product UI should assign a stable,
 project-scoped chat ID for each user-visible conversation.
+The runner keys homes by `chat.id` within its state root; changing the workspace
+does not create a new namespace for an existing ID.
+
+This separates conversation loading and runner-owned homes. It does not make
+two chats with the same writable project mount unable to read each other's
+project files. Shared named environments also reuse tool files independently
+of conversation state; see [session scope](USAGE.md#session-and-workspace-scope).
 
 ## Live acceptance
 

@@ -2,7 +2,9 @@
 
 > **A mounted-workspace isolation layer for agent CLIs.**
 
-Isolated Harness starts a real agent harness inside a container, with only the workspace you selected mounted into it. It keeps the agent effective on the real project while isolating unrelated host directories, chat memory, Skills, configuration and tool state.
+Isolated Harness starts an agent CLI inside a container with direct access to
+the project you select. Project/chat state stays separate from the host agent
+home. Named environments deliberately share prepared tools across projects.
 
 **Keywords:** agent isolation · mounted workspace · memory isolation · context isolation · authorization projection · Codex CLI · Claude Code · DeepSeek · Skills evaluation · agent pipelines · reproducible experiments
 
@@ -15,9 +17,9 @@ Isolated Harness starts a real agent harness inside a container, with only the w
 - **Mounted workspace.** The selected directory is bind-mounted directly, so the harness can edit the actual project. Other projects and the host home are not mounted.
 - **Reusable environment.** Select a named environment such as `drawing-review-v1` for Python, document tools and Chromium through `/workspace/runtime`. Writable sessions save dependency changes for later sessions; use `--environment-mode readonly` to keep tools fixed.
 - **Offline runtime proof.** Run `isolated-harness environment verify <name>` before a session to prove its declared Python packages and browser runtime are available without network access or an installation step.
-- **Memory and state.** Each project and named session has its own agent state. One chat or project does not silently inherit another chat's history, logs, Skills, plugins or configuration.
-- **Capabilities.** Skills, MCP servers and plugins are selected deliberately. Their selected versions and sources can be recorded for an evaluation or an engineering run.
-- **Authorization.** An adapter may project the minimum authorization material required for a run, then removes that projection when the run ends. Usable credentials are not written into the mounted workspace.
+- **Memory and state.** The selected project or named Codex session chooses the agent home and resumable state. Host agent history is not imported automatically; files already in the mounted project remain visible.
+- **Capabilities.** Select Skills and MCP configuration deliberately. Native CLI plugin state stays in the selected project home; runner-managed plugin activation remains planned.
+- **Authorization.** The host Codex login is projected temporarily and is not saved into the project. Other Harness logins follow their own selected project home, such as Claude Code's isolated login.
 
 ## Daily use
 
@@ -35,24 +37,29 @@ isolated-harness codex --workspace /path/to/project --environment drawing-review
 # List or refresh your toolsets.
 isolated-harness environment list
 isolated-harness environment update drawing-review-v1
+
+# Preview storage collection.
+isolated-harness environment prune --dry-run
 ```
 
-Harness programs automatically check for stable updates on startup. Inside
+Online, unpinned Harness programs check for stable updates at startup when the
+shared hourly check is due. Inside
 the container, `codex update` and `harness-update` also work without rebuilding
 Python or browsers. Use `--no-auto-update` to skip automatic checks or
 `--harness-version <version>` for a fixed release.
 
-An **environment** supplies a fallback Codex plus a prepared **runtime** (Python,
-packages, and browsers). Runtime images and Docker build caches are shared locally;
-containers, project data and chat state have separate lifetimes. Use `--environment` for both built and imported toolsets.
-`environment update` refreshes a verified revision without interrupting running
-sessions.
-Environments default to writable. Dependencies installed in the prepared tool
-directory are verified and saved when the session closes; later sessions inherit
-the new revision. Set a persistent policy with
-`environment mode <name> readonly|writable`, or override one session with
-`--environment-mode`. One writer and concurrent readonly sessions are supported.
-See the [relationship and sharing guide](docs/ENVIRONMENTS.md).
+Use one `--environment` selection for both built and imported toolsets.
+Environments default to writable: changed files under `/workspace/runtime` are
+checked and published when the session exits normally, then reused by later
+sessions selecting that environment. Running readers keep their revision.
+Only one writer per environment is allowed alongside readonly sessions.
+
+`--environment-mode readonly` freezes the tools; the selected project remains
+writable. `--harness-version` fixes the CLI version separately.
+Retention keeps current/previous revisions plus active references. Cache
+budgets trigger collection and can be exceeded while data is in use or retained
+by Docker; they are not a total disk quota.
+See [environment management and storage](docs/ENVIRONMENTS.md).
 
 ## Authorization and model access
 
@@ -93,6 +100,6 @@ The [requirements document](docs/REQUIREMENTS.md) describes the runtime, authori
 - [Requirements](docs/REQUIREMENTS.md) — environment, authorization and adapter requirements.
 - [Prepared environments](docs/ENVIRONMENTS.md) — reusable Python, document, browser/Chromium, and drawing-review images outside the workspace.
 - [Environment imports and updates](docs/ENVIRONMENTS.md#import-existing-tools) — manage existing Linux tool bundles through the same environment commands.
-- [Product requirements](docs/PRD.md) — product model, threat model and adapter contract.
-- [Implementation status](docs/IMPLEMENTATION.md) — implemented behavior and remaining work.
+- [Implementation status](docs/IMPLEMENTATION.md) — available behavior, acceptance evidence and remaining work.
+- [Product design](docs/PRD.md) — target contracts and planned APIs; not a feature-completion list.
 - [Chat isolation demo](docs/CHAT_ISOLATION_DEMO.md) — evidence for continuity within one chat and isolation between chats.

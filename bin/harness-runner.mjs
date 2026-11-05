@@ -13,6 +13,7 @@ import { buildImage, codexVersionPattern } from '../src/images.mjs';
 import { listHarnesses, prepareHarness, registerHarness } from '../src/harnesses.mjs';
 import { runHarness } from '../src/generic-harness.mjs';
 import { importEnvironment, removeEnvironment, setEnvironmentMode, updateEnvironment, verifyAndRecordEnvironment } from '../src/environment-manager.mjs';
+import { automaticallyCollectStorage, collectEnvironmentStorage } from '../src/environment-storage.mjs';
 
 const [command, subcommand, ...arguments_] = process.argv.slice(2);
 const usage = `Usage:
@@ -24,6 +25,7 @@ const usage = `Usage:
   harness-runner environment prebuild [preset ...]
   harness-runner environment list [--json]
   harness-runner environment inspect <name> [--json]
+  harness-runner environment prune [--dry-run] [--legacy-images]
   harness-runner environment mode <name> writable|readonly
   harness-runner environment import --name <name> --source <directory> [--base <environment>]
   harness-runner environment update <name> [--spec <file>]
@@ -130,6 +132,7 @@ try {
   else if (command === 'harness' && subcommand === 'update') {
     const program = await prepareHarness({ ...harnessOptions(arguments_), force: true });
     emit({ type: 'harness_updated', id: program.id, version: program.version, release: program.release });
+    await automaticallyCollectStorage({ stateRoot: defaultStateRoot() });
   }
   else if (command === 'harness' && subcommand === 'run') {
     const options = harnessOptions(arguments_);
@@ -166,6 +169,10 @@ try {
       const specPath = await presetEnvironmentSpec(preset);
       emit({ type: 'environment_built', ...(await buildEnvironment(specPath)) });
     }
+  }
+  else if (command === 'environment' && subcommand === 'prune') {
+    if (arguments_.some(value => !['--dry-run', '--legacy-images'].includes(value))) throw new Error(usage);
+    emit({ type: 'environment_storage', ...(await collectEnvironmentStorage({ dryRun: arguments_.includes('--dry-run'), legacyImages: arguments_.includes('--legacy-images') })) });
   }
   else if ((command === 'environment' || command === 'runtime') && subcommand === 'list') {
     if (arguments_.some(value => value !== '--json')) throw new Error(usage);

@@ -7,6 +7,7 @@ import { defaultStateRoot } from './run.mjs';
 import { codexVersionPattern, dockerOutput, inspectImage } from './images.mjs';
 import { readMacOsTrustBundle, resolveHostProxy } from './network.mjs';
 import { RunnerValidationError } from './errors.mjs';
+import { automaticallyCollectStorage, createStoragePin } from './environment-storage.mjs';
 
 const builtins = [
   { id: 'codex-cli', package: '@openai/codex', command: 'codex', seed: '/usr/local/lib/node_modules/@openai/codex' },
@@ -149,7 +150,7 @@ export async function prepareHarness({ id = 'codex-cli', image = 'codex-cli:loca
       await docker(['run', '--rm', '--read-only', '--network', 'none', '--entrypoint', `/program/bin/${harness.command}`, '--mount', `type=bind,src=${destination},dst=/program,readonly`, '--tmpfs', '/tmp:rw,nosuid,size=64m', '--env', 'HOME=/tmp', image, '--version']);
       const installedRelease = { id, package: harness.package, command: harness.command, version: target, release, platform: base.platform, installedAt: new Date().toISOString() };
       await save(join(destination, 'release.json'), installedRelease);
-      if (version === 'latest' || force) await save(join(root, 'current.json'), installedRelease);
+      if (version === 'latest' || force) await save(join(root, 'current.json'), { ...installedRelease, previousRelease: current?.release });
       return { ...installedRelease, root, harness, seeded };
     } catch (error) {
       await rm(destination, { recursive: true, force: true });
@@ -161,53 +162,65 @@ export async function prepareHarness({ id = 'codex-cli', image = 'codex-cli:loca
 
 export async function createHarnessSession({ id = 'codex-cli', image, stateRoot = defaultStateRoot(), offline = false, autoUpdate = true, version = 'latest', prepare = prepareHarness } = {}) {
   const options = { id, image, stateRoot, offline, autoUpdate, version };
-  const program = await prepare(options);
-  const parent = join(stateRoot, 'harness-controls');
-  await mkdir(parent, { recursive: true, mode: 0o700 });
-  const directory = await mkdtemp(join(parent, 'session-'));
-  const bin = join(directory, 'bin');
-  await mkdir(bin);
-  await copyFile(fileURLToPath(new URL('./harness-client.mjs', import.meta.url)), join(directory, 'client.mjs'));
-  await save(join(directory, 'session.json'), { id, command: program.command, package: program.package, release: version === 'latest' ? null : program.release, offline, programRoot: programMount });
-  for (const command of [program.command, 'harness-update', 'npm']) await writeFile(join(bin, command), `#!/bin/sh\nexec /usr/local/bin/node ${controlMount}/client.mjs ${command} "$@"\n`, { mode: 0o755 });
-  let busy;
-  let stopped = false;
-  const poll = async () => {
-    if (stopped || busy) return;
-    const request = (await readdir(directory)).find(name => /^[a-f0-9-]{36}\.request\.json$/.test(name));
-    if (!request) return;
-    busy = (async () => {
-      const requestPath = join(directory, request);
-      const responsePath = join(directory, request.replace('.request.', '.response.'));
-      try {
-        const file = await open(requestPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-        let message;
+  const usage = await createStoragePin({ program: { id }, images: image ? [image] : [] }, { stateRoot });
+  let directory;
+  try {
+    const program = await prepare(options);
+    await usage.update({ program: { id, root: program.root, release: program.release } });
+    const parent = join(stateRoot, 'harness-controls');
+    await mkdir(parent, { recursive: true, mode: 0o700 });
+    directory = await mkdtemp(join(parent, 'session-'));
+    const bin = join(directory, 'bin');
+    await mkdir(bin);
+    await copyFile(fileURLToPath(new URL('./harness-client.mjs', import.meta.url)), join(directory, 'client.mjs'));
+    await save(join(directory, 'session.json'), { id, command: program.command, package: program.package, release: version === 'latest' ? null : program.release, offline, programRoot: programMount });
+    for (const command of [program.command, 'harness-update', 'npm']) await writeFile(join(bin, command), `#!/bin/sh\nexec /usr/local/bin/node ${controlMount}/client.mjs ${command} "$@"\n`, { mode: 0o755 });
+    let busy;
+    let stopped = false;
+    const poll = async () => {
+      if (stopped || busy) return;
+      const request = (await readdir(directory)).find(name => /^[a-f0-9-]{36}\.request\.json$/.test(name));
+      if (!request) return;
+      busy = (async () => {
+        const requestPath = join(directory, request);
+        const responsePath = join(directory, request.replace('.request.', '.response.'));
         try {
-          if (!(await file.stat()).isFile()) throw new Error('Update requests must be regular files.');
-          const buffer = Buffer.alloc(4097);
-          const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-          if (bytesRead > 4096) throw new Error('Update request is too large.');
-          message = JSON.parse(buffer.subarray(0, bytesRead).toString('utf8'));
-        } finally { await file.close(); }
-        if (message.action !== 'update' || Object.keys(message).some(key => !['action', 'version'].includes(key))) throw new Error('Unsupported harness update request.');
-        if (offline) throw new RunnerValidationError('HARNESS_OFFLINE', 'Updates are unavailable in an offline session.');
-        if (version !== 'latest') throw new RunnerValidationError('HARNESS_VERSION_PINNED', 'This session is pinned to an exact harness version.');
-        const updated = await prepare({ ...options, version: message.version ?? 'latest', force: true });
-        await save(responsePath, { ok: true, version: updated.version });
-      } catch (error) { await save(responsePath, { ok: false, error: error.message }); }
-      finally { await rm(requestPath, { recursive: true, force: true }); }
-    })().finally(() => { busy = null; });
-    await busy;
-  };
-  const timer = setInterval(() => { poll().catch(() => {}); }, 100);
-  let refreshing;
-  const refreshTimer = !offline && autoUpdate && version === 'latest' ? setInterval(() => {
-    if (!refreshing) refreshing = prepare(options).catch(() => {}).finally(() => { refreshing = null; });
-  }, checkInterval) : null;
-  return {
-    program, directory,
-    dockerArgs: ['--mount', `type=bind,src=${program.root},dst=${programMount},readonly`, '--mount', `type=bind,src=${directory},dst=${controlMount}`],
-    command: ['/usr/local/bin/node', `${controlMount}/client.mjs`, program.command],
-    async close() { stopped = true; clearInterval(timer); clearInterval(refreshTimer); await Promise.allSettled([busy, refreshing]); await rm(directory, { recursive: true, force: true }); },
-  };
+          const file = await open(requestPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+          let message;
+          try {
+            if (!(await file.stat()).isFile()) throw new Error('Update requests must be regular files.');
+            const buffer = Buffer.alloc(4097);
+            const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+            if (bytesRead > 4096) throw new Error('Update request is too large.');
+            message = JSON.parse(buffer.subarray(0, bytesRead).toString('utf8'));
+          } finally { await file.close(); }
+          if (message.action !== 'update' || Object.keys(message).some(key => !['action', 'version'].includes(key))) throw new Error('Unsupported harness update request.');
+          if (offline) throw new RunnerValidationError('HARNESS_OFFLINE', 'Updates are unavailable in an offline session.');
+          if (version !== 'latest') throw new RunnerValidationError('HARNESS_VERSION_PINNED', 'This session is pinned to an exact harness version.');
+          const updated = await prepare({ ...options, version: message.version ?? 'latest', force: true });
+          await save(responsePath, { ok: true, version: updated.version });
+        } catch (error) { await save(responsePath, { ok: false, error: error.message }); }
+        finally { await rm(requestPath, { recursive: true, force: true }); }
+      })().finally(() => { busy = null; });
+      await busy;
+    };
+    const timer = setInterval(() => { poll().catch(() => {}); }, 100);
+    let refreshing;
+    const refreshTimer = !offline && autoUpdate && version === 'latest' ? setInterval(() => {
+      if (!refreshing) refreshing = prepare(options).catch(() => {}).finally(() => { refreshing = null; });
+    }, checkInterval) : null;
+    return {
+      program, directory,
+      dockerArgs: ['--mount', `type=bind,src=${program.root},dst=${programMount},readonly`, '--mount', `type=bind,src=${directory},dst=${controlMount}`],
+      command: ['/usr/local/bin/node', `${controlMount}/client.mjs`, program.command],
+      async close() {
+        stopped = true; clearInterval(timer); clearInterval(refreshTimer); await Promise.allSettled([busy, refreshing]);
+        await rm(directory, { recursive: true, force: true }); await usage.close();
+        await automaticallyCollectStorage({ stateRoot });
+      },
+    };
+  } catch (error) {
+    if (directory) await rm(directory, { recursive: true, force: true });
+    await usage.close(); throw error;
+  }
 }

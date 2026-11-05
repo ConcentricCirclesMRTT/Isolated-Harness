@@ -1,5 +1,5 @@
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { createReadStream, constants } from 'node:fs';
+import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { join, relative } from 'node:path';
 import { defaultStateRoot } from './run.mjs';
@@ -8,8 +8,10 @@ import { environmentRuntime, publishEnvironment, verifyImportedEnvironment } fro
 import { dockerOutput } from './images.mjs';
 import { lockEnvironment } from './environment-lock.mjs';
 import { RunnerValidationError } from './errors.mjs';
+import { automaticallyCollectStorage, cloneEnvironmentTree, createStoragePin, environmentSeedKey, environmentSnapshot,
+  touchEnvironmentSeed, withStorageLock, workMarker } from './environment-storage.mjs';
 
-const ignored = new Set(['__pycache__', '.cache', 'cache', '.links', 'runtime.json', '.environment-ready']);
+const ignored = new Set(['__pycache__', '.cache', 'cache', '.links', 'runtime.json', '.environment-ready', workMarker]);
 export function environmentMode(environment, override) {
   const mode = override ?? environment.mode ?? 'writable';
   if (!['writable', 'readonly'].includes(mode)) throw new RunnerValidationError('ENVIRONMENT_MODE_INVALID', 'Environment mode must be writable or readonly.');
@@ -35,7 +37,7 @@ export async function environmentFingerprint(path) {
 }
 
 async function imageSeed(environment, { stateRoot, docker }) {
-  const key = createHash('sha256').update(environment.runtimeImageId ?? environment.imageId ?? environment.image).digest('hex');
+  const key = environmentSeedKey(environment);
   const directory = join(stateRoot, 'environment-seeds');
   const destination = join(directory, key);
   await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -43,20 +45,35 @@ async function imageSeed(environment, { stateRoot, docker }) {
   const hasPython = Boolean(environment.spec?.pip?.length);
   if (existing) {
     const metadata = await readFile(join(destination, '.environment-ready'), 'utf8').then(JSON.parse).catch(() => ({}));
+    await touchEnvironmentSeed(destination);
     return { path: destination, layout: 'image', hasPython: metadata.hasPython ?? hasPython };
   }
   const staging = await mkdtemp(join(directory, '.seed-'));
+  const container = 'isolated-harness-seed-' + randomUUID();
   try {
-    const output = await docker(['run', '--rm', '--read-only', '--network', 'none', '--cap-drop=ALL', '--security-opt=no-new-privileges',
+    // Probe as the session user, then copy from the stopped container through
+    // Docker. Image files can be root-only (e.g. Playwright's *.deps files).
+    // Unlike cp inside that container, docker cp can read those files and,
+    // without --archive, gives the local copies to the calling host user.
+    const output = await docker(['run', '--name', container, '--read-only', '--network', 'none', '--cap-drop=ALL', '--security-opt=no-new-privileges',
       `--user=${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`, '--entrypoint', 'sh',
-      '--mount', `type=bind,src=${staging},dst=/out`, environment.image, '-c',
-      'set -eu; mkdir -p /out/venv /out/browsers; if [ -d /opt/isolated-harness/python ]; then cp -a /opt/isolated-harness/python/. /out/venv/; fi; if [ -d /opt/ms-playwright ]; then cp -a /opt/ms-playwright/. /out/browsers/; fi; ln -s venv /out/python; if [ -x /out/venv/bin/python ]; then printf true; else printf false; fi']);
-    const seededPython = output.trim() === 'true';
+      environment.image, '-c',
+      'set -eu; if [ -d /opt/isolated-harness/python ]; then echo venv; fi; if [ -d /opt/ms-playwright ]; then echo browsers; fi; if [ -x /opt/isolated-harness/python/bin/python ]; then echo python; fi']);
+    const entries = new Set(output.trim().split(/\s+/));
+    for (const [entry, source] of [['venv', '/opt/isolated-harness/python'], ['browsers', '/opt/ms-playwright']]) {
+      const path = join(staging, entry);
+      await mkdir(path, { mode: 0o700 });
+      if (entries.has(entry)) await docker(['cp', `${container}:${source}/.`, path]);
+    }
+    await symlink('venv', join(staging, 'python'));
+    const seededPython = entries.has('python');
     await writeFile(join(staging, '.environment-ready'), JSON.stringify({ hasPython: seededPython }));
     try { await rename(staging, destination); }
     catch (error) { if (!['EEXIST', 'ENOTEMPTY'].includes(error.code)) throw error; await rm(staging, { recursive: true, force: true }); }
+    await touchEnvironmentSeed(destination);
     return { path: destination, layout: 'image', hasPython: seededPython };
   } catch (error) { await rm(staging, { recursive: true, force: true }); throw error; }
+  finally { await docker(['rm', '--force', container]).catch(() => {}); }
 }
 
 /** Mutable tool directories only; never a host home, project, or Docker socket.
@@ -80,24 +97,36 @@ export async function prepareEnvironmentSession(environment, { mode, stateRoot =
   let selected = environment;
   let access = environmentMode(selected, mode);
   let release;
-  if (access === 'writable') {
-    release = await lockEnvironment(selected.name, { stateRoot });
-    try { selected = await resolveEnvironment(selected.name, { stateRoot }); access = environmentMode(selected, mode); }
-    catch (error) { await release(); throw error; }
-    if (access === 'readonly') { await release(); release = null; }
-  }
-  if (access === 'readonly') {
-    const runtime = await environmentRuntime(selected, { stateRoot });
-    return { environment: selected, mode: access, runtime, mounts: await environmentSessionMounts(runtime, false), direct: Boolean(runtime),
-      async finish() { return { saved: false, revision: selected.revision ?? 1 }; }, async close() {} };
-  }
-  let destination;
+  if (access === 'writable') release = await lockEnvironment(selected.name, { stateRoot });
+  let destination, usage;
   try {
+    await withStorageLock(async () => {
+      selected = await resolveEnvironment(selected.name, { stateRoot });
+      if (release) access = environmentMode(selected, mode);
+      usage = await createStoragePin({ environment: environmentSnapshot(selected), mode: access,
+        seedKey: selected.runtime ? null : environmentSeedKey(selected) }, { stateRoot, lockHeld: true });
+    }, { stateRoot });
+    if (access === 'readonly') {
+      if (release) { await release(); release = null; }
+      const runtime = await environmentRuntime(selected, { stateRoot });
+      let finished = false;
+      const finish = async () => {
+        if (!finished) {
+          finished = true; await usage.close();
+          await automaticallyCollectStorage({ stateRoot, docker });
+        }
+        return { saved: false, revision: selected.revision ?? 1 };
+      };
+      return { environment: selected, mode: access, runtime, mounts: await environmentSessionMounts(runtime, false), direct: Boolean(runtime),
+        finish, close: finish };
+    }
     const base = await environmentRuntime(selected, { stateRoot }) ?? await imageSeed(selected, { stateRoot, docker });
     const dataRoot = join(stateRoot, 'environment-data', selected.name);
     await mkdir(dataRoot, { recursive: true, mode: 0o700 });
     destination = await mkdtemp(join(dataRoot, 'session-'));
-    await cp(base.path, destination, { recursive: true, dereference: false, verbatimSymlinks: true, preserveTimestamps: true, mode: constants.COPYFILE_FICLONE });
+    await usage.update({ paths: [destination] });
+    const copyMode = await cloneEnvironmentTree(base.path, destination);
+    await writeFile(join(destination, workMarker), JSON.stringify({ state: 'working', pid: process.pid, updatedAt: Date.now() }));
     const before = await environmentFingerprint(destination);
     const runtime = { ...base, name: selected.name, path: destination, digest: before,
       entries: (await readdir(destination)).filter(name => !ignored.has(name)) };
@@ -108,7 +137,7 @@ export async function prepareEnvironmentSession(environment, { mode, stateRoot =
       '--env', 'PIP_CACHE_DIR=/run/environment-cache/pip', '--env', 'npm_config_cache=/run/environment-cache/npm');
     let finished = false;
     const context = {
-      environment: selected, mode: access, runtime, mounts, direct: true,
+      environment: selected, mode: access, runtime, mounts, direct: true, copyMode,
       async finish({ save = true } = {}) {
         if (finished) return context.result;
         finished = true;
@@ -131,18 +160,24 @@ export async function prepareEnvironmentSession(environment, { mode, stateRoot =
           const old = new Map((selected.spec.pip ?? []).map(p => [p.split('==')[0].toLowerCase().replaceAll('_', '-'), p]));
           manifest.spec = { ...selected.spec, pip: (proof.packages ?? []).filter(p => !['pip', 'setuptools', 'wheel'].includes(p.name.toLowerCase()))
             .map(p => old.get(p.name.toLowerCase().replaceAll('_', '-')) ?? p.name) };
+          await writeFile(join(destination, workMarker), JSON.stringify({ state: 'saved', updatedAt: Date.now() }));
           await publishEnvironment(manifest, stateRoot);
           return context.result = { saved: true, revision: manifest.revision };
         } catch (error) {
+          await writeFile(join(destination, workMarker), JSON.stringify({ state: 'failed', updatedAt: Date.now() })).catch(() => {});
           throw new RunnerValidationError('ENVIRONMENT_SAVE_FAILED', `Environment changes could not be verified/saved; the previous revision is still selected. Changes remain at ${destination}. ${error.message}`);
-        } finally { await release(); }
+        } finally {
+          await usage.close(); await release();
+          await automaticallyCollectStorage({ stateRoot, docker });
+        }
       },
       async close() { if (!finished) await context.finish({ save: false }); },
     };
     return context;
   } catch (error) {
     if (destination) await rm(destination, { recursive: true, force: true });
-    await release();
+    if (usage) await usage.close();
+    if (release) await release();
     throw error;
   }
 }
