@@ -22,16 +22,17 @@ async function writeReceipt(path, receipt) { await writeFile(path, `${JSON.strin
 function waitForExit(child) { return new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', (code, signal) => resolve({ code, signal })); }); }
 
 export async function startCodexRun(rawSpec, options = {}) {
+  const preparationStarted = performance.now();
   const spec = validateRunSpec(rawSpec);
   if (!spec.task) throw new RunnerValidationError('TASK_REQUIRED', 'A Codex run requires RunSpec.task.');
   const stateRoot = options.stateRoot ?? defaultStateRoot();
   await planMounts(spec.mounts, { runnerStateRoot: stateRoot });
   const session = await (options.createProgramSession ?? createHarnessSession)({ image: spec.harness.image ?? 'codex-cli:local', stateRoot, offline: spec.isolation?.profile === 'offline', autoUpdate: spec.harness.autoUpdate ?? true, version: spec.harness.version ?? 'latest' });
-  try { return await executeCodexRun(spec, { ...options, stateRoot, harnessSession: session }); }
+  try { return await executeCodexRun(spec, { ...options, stateRoot, preparationStarted, harnessSession: session }); }
   finally { await session.close(); }
 }
 
-async function executeCodexRun(rawSpec, { stateRoot = defaultStateRoot(), onEvent = () => {}, spawnProcess = spawn, harnessSession } = {}) {
+async function executeCodexRun(rawSpec, { stateRoot = defaultStateRoot(), onEvent = () => {}, spawnProcess = spawn, preparationStarted, harnessSession } = {}) {
   const spec = validateRunSpec(rawSpec);
   if (!spec.task) throw new RunnerValidationError('TASK_REQUIRED', 'A Codex run requires RunSpec.task.');
   const runId = randomUUID();
@@ -74,15 +75,17 @@ async function executeCodexRun(rawSpec, { stateRoot = defaultStateRoot(), onEven
   catch (error) { await rm(sessionCodexHome, { recursive: true, force: true }); throw error; }
   const plan = buildCodexContainerPlan({ image: spec.harness.image ?? 'codex-cli:local', mounts, workingDirectory: spec.workingDirectory, sessionCodexHome, profile: spec.isolation?.profile ?? 'contained', task: spec.task, user: hostUser(), trustedCa, networkEnvironment: hostProxy.environment, persistentChat: Boolean(spec.chat), resumeThreadId: chatState?.threadId, harnessSession });
   const receipt = { version: 'v1', runId, state: 'starting', startedAt: new Date().toISOString(), harness: { id: spec.harness.id, image: spec.harness.image ?? 'codex-cli:local', version: harnessSession.program.version, release: harnessSession.program.release, updateError: harnessSession.program.updateError ?? null }, chat: spec.chat ? { id: spec.chat.id, continued: Boolean(chatState?.threadId) } : null, isolation: { profile: plan.profile, user: hostUser(), network: plan.profile === 'offline' ? 'none' : 'bridge', hostProxy: hostProxy.status, trustedCa: trustedCaSource, session: spec.chat ? 'chat-scoped' : 'ephemeral' }, credential: { provider: 'host-codex', status: 'available' }, mounts, capabilities: { requested: resolvedCapabilities, registered: registeredCapabilities }, logs: { stdoutPath, stderrPath }, exit: null };
+  receipt.timings = { preparationMs: Math.round(performance.now() - preparationStarted), firstOutputMs: null };
   await writeReceipt(receiptPath, receipt);
   onEvent({ type: 'starting', runId, at: receipt.startedAt });
   let child;
   let exitPromise;
+  const launchStarted = performance.now();
   try { child = spawnProcess('docker', plan.dockerArgs, { stdio: ['ignore', 'pipe', 'pipe'] }); exitPromise = waitForExit(child); }
   catch (error) { receipt.state = 'failed'; receipt.exit = { code: null, signal: null, reason: String(error) }; receipt.finishedAt = new Date().toISOString(); await writeReceipt(receiptPath, receipt); await rm(sessionCodexHome, { recursive: true, force: true }); throw error; }
   receipt.state = 'running'; await writeReceipt(receiptPath, receipt); onEvent({ type: 'running', runId, at: new Date().toISOString() });
   let startedThreadId = chatState?.threadId;
-  const relay = (stream, path, type) => stream.on('data', async chunk => { const text = chunk.toString(); if (type === 'stdout') for (const line of text.trim().split('\n')) { const parsed = parseCodexJsonLine(line); if (parsed?.raw.type === 'thread.started') startedThreadId = parsed.raw.thread_id; if (parsed) onEvent({ type: 'codex_event', runId, at: new Date().toISOString(), ...parsed }); } await appendFile(path, text, { mode: 0o600 }); onEvent({ type, runId, at: new Date().toISOString(), text }); });
+  const relay = (stream, path, type) => stream.on('data', async chunk => { receipt.timings.firstOutputMs ??= Math.round(performance.now() - launchStarted); const text = chunk.toString(); if (type === 'stdout') for (const line of text.trim().split('\n')) { const parsed = parseCodexJsonLine(line); if (parsed?.raw.type === 'thread.started') startedThreadId = parsed.raw.thread_id; if (parsed) onEvent({ type: 'codex_event', runId, at: new Date().toISOString(), ...parsed }); } await appendFile(path, text, { mode: 0o600 }); onEvent({ type, runId, at: new Date().toISOString(), text }); });
   relay(child.stdout, stdoutPath, 'stdout'); relay(child.stderr, stderrPath, 'stderr');
   try {
     const exit = await exitPromise;

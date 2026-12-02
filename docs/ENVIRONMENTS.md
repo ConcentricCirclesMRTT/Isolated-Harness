@@ -1,5 +1,11 @@
 # Environments
 
+A minimal environment spec is `{"name":"browser-review","playwright":["chromium"]}`.
+The builder defaults to schema v1 and the local Codex image. Browser declarations
+add the Python Playwright package automatically. Python packages or browsers enable
+the workspace runtime by default. Explicit v1 settings remain supported.
+
+
 An **environment** is the single reusable toolset you select for an isolated
 session. It owns the execution image and its prepared Python, packages and
 browsers. Docker dependency snapshots and imported tool bundles are internal

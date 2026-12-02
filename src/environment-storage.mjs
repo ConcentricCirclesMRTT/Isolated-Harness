@@ -1,4 +1,4 @@
-import { cp, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, statfs, utimes, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -147,9 +147,28 @@ function buildCacheRecords(output) {
 export async function collectEnvironmentStorage({ stateRoot = defaultStateRoot(), dryRun = false,
   docker = dockerOutput, images = true, legacyImages = false, policy = storagePolicy, now = Date.now() } = {}) {
   policy = { ...storagePolicy, ...policy };
+  // Published seeds are immutable. Pre-size them before taking the pin/publication
+  // lock, and reuse a measurement only for the same directory incarnation.
+  await mkdir(stateRoot, { recursive: true, mode: 0o700 });
+  const root = await realpath(stateRoot);
+  const seedRoot = join(root, 'environment-seeds');
+  const measurements = new Map();
+  if (await safeDirectory(root, seedRoot)) for (const entry of await entries(seedRoot)) {
+    if (!entry.isDirectory() || !/^[a-f0-9]{64}$/.test(entry.name)) continue;
+    const path = join(seedRoot, entry.name);
+    try {
+      const info = await lstat(path);
+      if (info.isDirectory()) measurements.set(path, { info, bytes: await treeBytes(path) });
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  const availableBytes = async () => {
+    const fs = await statfs(root).catch(() => null);
+    return fs ? fs.bavail * fs.bsize : null;
+  };
   return withStorageLock(async () => {
-    await mkdir(stateRoot, { recursive: true, mode: 0o700 });
-    const root = await realpath(stateRoot);
+    const freeBefore = dryRun ? null : await availableBytes();
     const report = { dryRun, policy, removed: [], images: [], logicalBytes: 0, deferred: [], warnings: [] };
     const protectedPaths = new Set(), protectedImages = new Set(), manifests = [], pins = [], busyNames = new Set();
     const protectPath = path => {
@@ -225,14 +244,16 @@ export async function collectEnvironmentStorage({ stateRoot = defaultStateRoot()
         await remove(path, 'revision', await treeBytes(path));
       }
     }
-    const seedRoot = join(root, 'environment-seeds'), seeds = [];
+    const seeds = [];
     if (await safeDirectory(root, seedRoot)) for (const entry of await entries(seedRoot)) {
       if (!entry.isDirectory()) continue;
       const path = join(seedRoot, entry.name), info = await stat(path);
       if (!await safeDirectory(root, path)) continue;
       // An interrupted export has no ready marker. Leave fresh/active work.
       if (entry.name.startsWith('.seed-') && (busyNames.size || now - info.mtimeMs < 86400_000)) continue;
-      seeds.push({ path, bytes: await treeBytes(path), usedAt: info.mtimeMs });
+      const measured = measurements.get(path);
+      const sameDirectory = measured && measured.info.dev === info.dev && measured.info.ino === info.ino && measured.info.ctimeMs === info.ctimeMs;
+      seeds.push({ path, bytes: sameDirectory ? measured.bytes : await treeBytes(path), usedAt: info.mtimeMs });
     }
     let seedBytes = seeds.reduce((sum, seed) => sum + seed.bytes, 0);
     for (const seed of seeds.sort((a, b) => a.usedAt - b.usedAt)) {
@@ -359,6 +380,10 @@ export async function collectEnvironmentStorage({ stateRoot = defaultStateRoot()
           report.deferred.push({ reason: 'Docker retained build-cache records after scoped cleanup; retry after image/container references change' });
         }
       } catch (error) { report.warnings.push('Scoped BuildKit cache cleanup unavailable: ' + error.message); }
+    }
+    if (freeBefore !== null) {
+      const freeAfter = await availableBytes();
+      if (freeAfter !== null) report.filesystemAvailableBytesDelta = freeAfter - freeBefore;
     }
     return report;
   }, { stateRoot });

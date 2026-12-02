@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { defaultStateRoot } from '../src/run.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { startInteractiveCodex } from '../src/interactive.mjs';
@@ -48,7 +51,15 @@ try {
   const argv = process.argv.slice(2);
   if (runnerCommands.has(argv[0])) process.exitCode = await delegateToRunner(argv);
   else {
-    const result = await startInteractiveCodex(parse(argv));
+    const options = parse(argv);
+    if (!options.environmentName && !options.runtimeName && !options.image) {
+      try {
+        options.environmentName = (await readFile(join(defaultStateRoot(), 'default-environment'), 'utf8')).trim();
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+    }
+    const result = await startInteractiveCodex(options);
     process.exitCode = result.exit.code ?? 1;
   }
 } catch (error) {

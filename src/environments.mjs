@@ -35,9 +35,10 @@ export function parseEnvironmentSpec(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) reject('ENVIRONMENT_SPEC_INVALID', 'Environment spec must be a JSON object.');
   const allowed = new Set(['version', 'name', 'baseImage', 'apt', 'pip', 'playwright', 'pythonVersion', 'packageMirror', 'workspaceRuntime', 'trustedCaFile', 'bundledRuntimeDigest']);
   for (const key of Object.keys(raw)) if (!allowed.has(key)) reject('ENVIRONMENT_SPEC_UNKNOWN_FIELD', `Unknown environment field: ${key}`);
-  if (raw.version !== 'v1') reject('ENVIRONMENT_SPEC_VERSION', 'Environment spec version must be "v1".');
+  if (raw.version !== undefined && raw.version !== 'v1') reject('ENVIRONMENT_SPEC_VERSION', 'Environment spec version must be "v1".');
   if (typeof raw.name !== 'string' || !environmentName.test(raw.name)) reject('ENVIRONMENT_NAME_INVALID', 'Environment name must use lowercase letters, digits, dots, underscores, or dashes.');
-  if (typeof raw.baseImage !== 'string' || !imageName.test(raw.baseImage)) reject('ENVIRONMENT_BASE_IMAGE_INVALID', 'baseImage must be a safe Docker image reference.');
+  const baseImage = raw.baseImage === undefined ? 'codex-cli:local' : raw.baseImage;
+  if (typeof baseImage !== 'string' || !imageName.test(baseImage)) reject('ENVIRONMENT_BASE_IMAGE_INVALID', 'baseImage must be a safe Docker image reference.');
   if (raw.pythonVersion !== undefined && (typeof raw.pythonVersion !== 'string' || !pythonVersions.has(raw.pythonVersion))) reject('ENVIRONMENT_PYTHON_VERSION_INVALID', 'pythonVersion must be a supported image runtime version.');
   if (raw.packageMirror !== undefined && (typeof raw.packageMirror !== 'string' || !packageMirrors.has(raw.packageMirror))) reject('ENVIRONMENT_MIRROR_INVALID', 'packageMirror must name a supported package mirror.');
   if (raw.workspaceRuntime !== undefined && typeof raw.workspaceRuntime !== 'boolean') reject('ENVIRONMENT_RUNTIME_INVALID', 'workspaceRuntime must be a boolean.');
@@ -48,7 +49,7 @@ export function parseEnvironmentSpec(raw) {
   if (!Array.isArray(playwright) || playwright.some(browser => typeof browser !== 'string' || !playwrightBrowser.has(browser))) reject('ENVIRONMENT_PLAYWRIGHT_INVALID', 'playwright may contain only chromium, firefox, or webkit.');
   const pip = normalizeStringList(raw.pip, 'pip', pipRequirement);
   if (playwright.length && !pip.some(requirement => requirement.split('==')[0] === 'playwright')) pip.push('playwright');
-  return { version: 'v1', name: raw.name, baseImage: raw.baseImage, apt, pip: pip.sort(), playwright: [...new Set(playwright)].sort(), pythonVersion: raw.pythonVersion, packageMirror: raw.packageMirror, workspaceRuntime: raw.workspaceRuntime ?? Boolean(pip.length || playwright.length), trustedCaFile: raw.trustedCaFile, bundledRuntimeDigest: raw.bundledRuntimeDigest };
+  return { version: 'v1', name: raw.name, baseImage, apt, pip: pip.sort(), playwright: [...new Set(playwright)].sort(), pythonVersion: raw.pythonVersion, packageMirror: raw.packageMirror, workspaceRuntime: raw.workspaceRuntime ?? Boolean(pip.length || playwright.length), trustedCaFile: raw.trustedCaFile, bundledRuntimeDigest: raw.bundledRuntimeDigest };
 }
 
 export async function loadEnvironmentSpec(path) {
@@ -92,9 +93,7 @@ export function renderEnvironmentDockerfile(spec, { includeTrustedCa = Boolean(s
     if (spec.pip.length) lines.push('RUN --mount=type=cache,id=isolated-harness-pip,target=/root/.cache/pip,sharing=locked python3 -m venv /opt/isolated-harness/python && /opt/isolated-harness/python/bin/pip install --disable-pip-version-check ' + spec.pip.join(' '));
     if (spec.playwright.length) {
       if (bundledRuntime) lines.push('COPY bundled-runtime/browsers /opt/ms-playwright');
-      // This cache is build-only. Sessions use immutable image layers.
-      lines.push(`RUN --mount=type=cache,id=isolated-harness-browsers-\${TARGETOS}-\${TARGETARCH},target=/var/cache/isolated-harness-browsers,sharing=locked ${bundledRuntime ? 'cp -a /opt/ms-playwright/. /var/cache/isolated-harness-browsers/ && ' : ''}PLAYWRIGHT_SKIP_BROWSER_GC=1 NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt PLAYWRIGHT_BROWSERS_PATH=/var/cache/isolated-harness-browsers /opt/isolated-harness/python/bin/python -m playwright install --with-deps ${spec.playwright.join(' ')} && mkdir -p /opt/ms-playwright && cp -a /var/cache/isolated-harness-browsers/. /opt/ms-playwright/`);
-      lines.push('ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright');
+      lines.push(`RUN NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright /opt/isolated-harness/python/bin/python -m playwright install --with-deps ${spec.playwright.join(' ')}`);
     }
   }
   if (runtimeImage) {
@@ -103,7 +102,7 @@ export function renderEnvironmentDockerfile(spec, { includeTrustedCa = Boolean(s
     lines.push('RUN rm -f /usr/local/share/ca-certificates/isolated-harness.crt');
     if (includeTrustedCa) lines.push('COPY trusted-ca.pem /usr/local/share/ca-certificates/isolated-harness.crt');
     lines.push('RUN if command -v update-ca-certificates >/dev/null; then update-ca-certificates --fresh; fi');
-    if (repairBrowsers && spec.playwright.length) lines.push(`RUN --mount=type=cache,id=isolated-harness-browsers-\${TARGETOS}-\${TARGETARCH},target=/var/cache/isolated-harness-browsers,sharing=locked cp -a /opt/ms-playwright/. /var/cache/isolated-harness-browsers/ && PLAYWRIGHT_SKIP_BROWSER_GC=1 NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt PLAYWRIGHT_BROWSERS_PATH=/var/cache/isolated-harness-browsers /opt/isolated-harness/python/bin/python -m playwright install ${spec.playwright.join(' ')} && cp -a /var/cache/isolated-harness-browsers/. /opt/ms-playwright/`);
+    if (repairBrowsers && spec.playwright.length) lines.push(`RUN NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright /opt/isolated-harness/python/bin/python -m playwright install ${spec.playwright.join(' ')}`);
   }
   if (spec.pip.length) lines.push('ENV VIRTUAL_ENV=/opt/isolated-harness/python', 'ENV PATH=/opt/isolated-harness/python/bin:${PATH}', 'ENV UV_SYSTEM_CERTS=true');
   if (spec.playwright.length) lines.push('ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright');

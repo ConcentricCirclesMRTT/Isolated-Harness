@@ -160,3 +160,10 @@ test('adding ps to a v3 image reuses its Python and browser snapshot without dow
     assert.equal(builds, 2);
   } finally { await rm(stateRoot, { recursive: true, force: true }); }
 });
+
+test('compact browser settings resolve to the explicit v1 configuration', () => {
+  const compact = { name: 'browser', playwright: ['chromium'] };
+  assert.deepEqual(parseEnvironmentSpec(compact), parseEnvironmentSpec({
+    ...compact, version: 'v1', baseImage: 'codex-cli:local', pip: ['playwright'], workspaceRuntime: true,
+  }));
+});

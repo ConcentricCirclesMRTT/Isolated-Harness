@@ -1,7 +1,4 @@
 {
-  "version": "v1",
   "name": "browser-review-v1",
-  "baseImage": "codex-cli:local",
-  "playwright": ["chromium"],
-  "workspaceRuntime": true
+  "playwright": ["chromium"]
 }
