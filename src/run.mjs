@@ -32,7 +32,22 @@ export async function startCodexRun(rawSpec, options = {}) {
   finally { await session.close(); }
 }
 
-async function executeCodexRun(rawSpec, { stateRoot = defaultStateRoot(), onEvent = () => {}, spawnProcess = spawn, preparationStarted, harnessSession } = {}) {
+// Docker Desktop can briefly keep a nested mount busy after --rm.
+// Delete the login first; only retry transient errors on this disposable home.
+export async function removeTemporaryHome(home, directory = home) {
+  await rm(join(home, 'auth.json'), { force: true });
+  for (let retry = 0; ; retry++) {
+    try {
+      await rm(directory, { recursive: true, force: true, maxRetries: 2 });
+      return;
+    } catch (error) {
+      if (process.platform !== 'darwin' || error.code !== 'EACCES' || retry >= 5) throw error;
+      await new Promise(resolve => setTimeout(resolve, 200 * 2 ** retry));
+    }
+  }
+}
+
+async function executeCodexRun(rawSpec, { stateRoot = defaultStateRoot(), onEvent = () => {}, spawnProcess = spawn, preparationStarted, harnessSession, registerCapabilities = materializeCapabilities } = {}) {
   const spec = validateRunSpec(rawSpec);
   if (!spec.task) throw new RunnerValidationError('TASK_REQUIRED', 'A Codex run requires RunSpec.task.');
   const runId = randomUUID();
@@ -71,8 +86,8 @@ async function executeCodexRun(rawSpec, { stateRoot = defaultStateRoot(), onEven
     }
   }
   let registeredCapabilities = chatState?.registeredCapabilities;
-  try { if (isNewChat || !registeredCapabilities) registeredCapabilities = await materializeCapabilities(resolvedCapabilities, { stateRoot, sessionCodexHome }); }
-  catch (error) { await rm(sessionCodexHome, { recursive: true, force: true }); throw error; }
+  try { if (isNewChat || !registeredCapabilities) registeredCapabilities = await registerCapabilities(resolvedCapabilities, { stateRoot, sessionCodexHome }); }
+  catch (error) { await removeTemporaryHome(sessionCodexHome); throw error; }
   const plan = buildCodexContainerPlan({ image: spec.harness.image ?? 'codex-cli:local', mounts, workingDirectory: spec.workingDirectory, sessionCodexHome, profile: spec.isolation?.profile ?? 'contained', task: spec.task, user: hostUser(), trustedCa, networkEnvironment: hostProxy.environment, persistentChat: Boolean(spec.chat), resumeThreadId: chatState?.threadId, harnessSession });
   const receipt = { version: 'v1', runId, state: 'starting', startedAt: new Date().toISOString(), harness: { id: spec.harness.id, image: spec.harness.image ?? 'codex-cli:local', version: harnessSession.program.version, release: harnessSession.program.release, updateError: harnessSession.program.updateError ?? null }, chat: spec.chat ? { id: spec.chat.id, continued: Boolean(chatState?.threadId) } : null, isolation: { profile: plan.profile, user: hostUser(), network: plan.profile === 'offline' ? 'none' : 'bridge', hostProxy: hostProxy.status, trustedCa: trustedCaSource, session: spec.chat ? 'chat-scoped' : 'ephemeral' }, credential: { provider: 'host-codex', status: 'available' }, mounts, capabilities: { requested: resolvedCapabilities, registered: registeredCapabilities }, logs: { stdoutPath, stderrPath }, exit: null };
   receipt.timings = { preparationMs: Math.round(performance.now() - preparationStarted), firstOutputMs: null };
@@ -82,7 +97,7 @@ async function executeCodexRun(rawSpec, { stateRoot = defaultStateRoot(), onEven
   let exitPromise;
   const launchStarted = performance.now();
   try { child = spawnProcess('docker', plan.dockerArgs, { stdio: ['ignore', 'pipe', 'pipe'] }); exitPromise = waitForExit(child); }
-  catch (error) { receipt.state = 'failed'; receipt.exit = { code: null, signal: null, reason: String(error) }; receipt.finishedAt = new Date().toISOString(); await writeReceipt(receiptPath, receipt); await rm(sessionCodexHome, { recursive: true, force: true }); throw error; }
+  catch (error) { receipt.state = 'failed'; receipt.exit = { code: null, signal: null, reason: String(error) }; receipt.finishedAt = new Date().toISOString(); await writeReceipt(receiptPath, receipt); await removeTemporaryHome(sessionCodexHome); throw error; }
   receipt.state = 'running'; await writeReceipt(receiptPath, receipt); onEvent({ type: 'running', runId, at: new Date().toISOString() });
   let startedThreadId = chatState?.threadId;
   const relay = (stream, path, type) => stream.on('data', async chunk => { receipt.timings.firstOutputMs ??= Math.round(performance.now() - launchStarted); const text = chunk.toString(); if (type === 'stdout') for (const line of text.trim().split('\n')) { const parsed = parseCodexJsonLine(line); if (parsed?.raw.type === 'thread.started') startedThreadId = parsed.raw.thread_id; if (parsed) onEvent({ type: 'codex_event', runId, at: new Date().toISOString(), ...parsed }); } await appendFile(path, text, { mode: 0o600 }); onEvent({ type, runId, at: new Date().toISOString(), text }); });
@@ -101,6 +116,6 @@ async function executeCodexRun(rawSpec, { stateRoot = defaultStateRoot(), onEven
   } finally {
     // Auth is run-scoped. Logs and the redacted receipt stay in runner state,
     // but the session home never becomes a future session's memory.
-    if (!chatDirectory && existsSync(sessionCodexHome)) await rm(sessionCodexHome, { recursive: true, force: true });
+    if (!chatDirectory && existsSync(sessionCodexHome)) await removeTemporaryHome(sessionCodexHome);
   }
 }

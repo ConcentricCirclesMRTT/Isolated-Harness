@@ -1,0 +1,1 @@
+请使用 count-items 技能清点 sample.csv，生成 summary.json，并告诉我结果。

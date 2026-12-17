@@ -1,4 +1,5 @@
-import { cp, lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, readdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, relative, resolve, sep } from 'node:path';
 import { RunnerValidationError } from './errors.mjs';
@@ -62,7 +63,10 @@ async function digestDirectory(root) {
       const meta = await lstat(path);
       if (meta.isSymbolicLink()) throw new RunnerValidationError('CAPABILITY_SYMLINK_FORBIDDEN', `Capability sources may not contain symlinks: ${rel}`);
       if (meta.isDirectory()) { hash.update(`dir\0${rel}\0`); await visit(path); }
-      else if (meta.isFile()) { hash.update(`file\0${rel}\0`); hash.update(await readFile(path)); }
+      else if (meta.isFile()) {
+        hash.update(`file\0${rel}\0`);
+        for await (const chunk of createReadStream(path)) hash.update(chunk);
+      }
       else throw new RunnerValidationError('CAPABILITY_SOURCE_INVALID', `Unsupported capability entry: ${rel}`);
     }
   }

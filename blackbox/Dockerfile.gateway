@@ -1,0 +1,7 @@
+FROM python:3.12-slim-bookworm
+RUN mkdir /socket && chown 1000:1000 /socket \
+    && pip install --no-cache-dir 'mitmproxy==11.0.2' 'bcrypt<5'
+COPY gateway.py gateway_capable.py route_policy.py model_api_filter.py routing_cache.py desktop_egress.py /app/
+ENV PYTHONPATH=/app
+USER 1000:1000
+CMD ["python3", "/app/gateway_capable.py"]

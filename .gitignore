@@ -23,3 +23,27 @@ coverage/
 
 # Operating system files
 .DS_Store
+
+# Local blackbox launcher, received files and test records
+__pycache__/
+*.py[cod]
+/blackbox/.runtime/
+/blackbox/.backups/
+/blackbox/最近一次输出.txt
+/blackbox/verification/
+/blackbox/runtime/bundle-manifest.json
+/blackbox/runs/
+**/测试记录/
+**/本次输入/
+**/auth.json
+**/codex-home/
+**/credential-projections/
+**/network-audit.jsonl
+**/network-rejections.jsonl
+*.sqlite*
+# The launcher can use a custom archive name. Keep UUID-named test roots out.
+**/????????-????-????-????-????????????/
+**/skill-updates/
+**/input-sources.json
+**/pending-skill-update.json
+**/runner.stderr.log

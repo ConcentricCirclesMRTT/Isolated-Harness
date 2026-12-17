@@ -1,0 +1,50 @@
+FROM node:22-bookworm-slim AS node
+FROM python:3.12-slim-bookworm
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=3 update \
+    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+       ca-certificates nano poppler-utils libreoffice-writer libreoffice-calc libreoffice-impress \
+       chromium freecad-python3 fonts-noto-cjk fonts-dejavu-core fonts-liberation \
+       git ripgrep jq tesseract-ocr tesseract-ocr-chi-sim fontconfig libfontconfig1 libfreetype6 \
+       python3-venv python3-numpy python3-sympy python3-pil libgl1 libglu1-mesa \
+    && rm -rf /var/lib/apt/lists/*
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 CHROMIUM_PATH=/usr/bin/chromium \
+    MPLCONFIGDIR=/tmp/matplotlib XDG_CACHE_HOME=/tmp/cache XDG_CONFIG_HOME=/tmp/config \
+    QT_QPA_PLATFORM=offscreen PIP_DISABLE_PIP_VERSION_CHECK=1
+COPY requirements-capable.txt /opt/blackbox/requirements.txt
+RUN python3.12 -m venv /opt/pdf \
+    && /opt/pdf/bin/pip install --no-cache-dir -r /opt/blackbox/requirements.txt \
+    && /opt/pdf/bin/pip freeze > /opt/blackbox/python-lock.txt \
+    && /usr/bin/python3 -m venv --system-site-packages /opt/cad \
+    && /opt/cad/bin/pip install --no-cache-dir sympy==1.14.0 jsonschema PyYAML networkx
+RUN npm install --prefix /opt/blackbox --omit=dev --no-audit --no-fund \
+       pdf-lib@1 docx@9 exceljs@4 pptxgenjs@4 playwright-core@1 sharp@0.34 @napi-rs/canvas@0.1 \
+    && npm cache clean --force
+ARG CODEX_VERSION=0.177.3
+RUN npm install -g --no-audit --no-fund "@openai/codex@${CODEX_VERSION}" \
+    && test "$(codex --version)" = "codex-cli ${CODEX_VERSION}" \
+    && npm cache clean --force
+COPY gateway.py /usr/local/bin/gateway.py
+COPY entrypoint.py /usr/local/bin/blackbox-entrypoint
+COPY runtime/skills /opt/blackbox/skills
+COPY runtime/skills /run/codex-home/.agents/skills
+COPY runtime/*.py runtime/*.mjs runtime/public-doc-hosts.json /opt/blackbox/
+ARG BLACKBOX_UID=501
+# Debian's Part extension needs the FreeCAD core initialized before import.
+# Only the FreeCAD wrapper adds this directory to its interpreter's path.
+RUN mkdir -p /opt/blackbox/cad-startup \
+    && printf 'import FreeCAD\n' > /opt/blackbox/cad-startup/sitecustomize.py
+RUN if ! getent passwd "$BLACKBOX_UID" > /dev/null; then \
+      useradd --uid "$BLACKBOX_UID" --no-create-home --home-dir /run/codex-home blackbox-runner; \
+    fi \
+    && chmod 755 /usr/local/bin/blackbox-entrypoint /opt/blackbox/freecad_python.py \
+    && mkdir -p /opt/blackbox/bin \
+    && for exe in libreoffice soffice pdftoppm pdfinfo; do ln -s "/usr/bin/$exe" "/opt/blackbox/bin/$exe"; done \
+    && /opt/pdf/bin/python -c 'import pymupdf, OCP, openpyxl, docx, pptx, playwright, mcp.server.fastmcp' \
+    && /opt/blackbox/freecad_python.py -c 'import Part; assert abs(Part.makeBox(2, 3, 4).Volume - 24) < 1e-8'
+ENV PATH="/opt/pdf/bin:${PATH}" NODE_PATH=/opt/blackbox/node_modules \
+    RUNTIME_NODE_MODULES=/opt/blackbox/node_modules CODEX_PRIMARY_RUNTIME_NODE_MODULES=/opt/blackbox/node_modules
+USER ${BLACKBOX_UID}
